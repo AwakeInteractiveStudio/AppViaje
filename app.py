@@ -186,10 +186,15 @@ elif menu == "🏨 Alojamientos":
                 ejecutar_query("DELETE FROM Alojamientos WHERE id_alojamiento=?", (id_h_sel,))
                 st.rerun()
 
-# --- PESTAÑA 2: PUNTOS DE TRÁNSITO (¡NUEVA!) ---
+# --- PESTAÑA 2: PUNTOS DE TRÁNSITO ---
 elif menu == "🚉 Puntos de Tránsito":
     st.header("Gestor de Estaciones y Aeropuertos")
     
+    # Preparamos la lista de ciudades disponibles
+    opciones_ciudades = list(opciones_lugares.keys())
+    if not opciones_ciudades:
+        opciones_ciudades = [""] # Por si aún no hay lugares registrados en la BD
+
     with st.expander("➕ Agregar Nuevo Punto de Tránsito"):
         with st.form("form_nuevo_punto", clear_on_submit=True):
             c1, c2 = st.columns(2)
@@ -197,7 +202,8 @@ elif menu == "🚉 Puntos de Tránsito":
                 n_punto = st.text_input("Nombre (Ej: Incheon T1, Estación Central)")
                 t_punto = st.selectbox("Tipo", ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro"])
             with c2:
-                c_punto = st.text_input("Ciudad/Ubicación")
+                # Ahora es un selectbox basado en tus Lugares
+                c_punto = st.selectbox("Ciudad/Ubicación", opciones_ciudades)
                 notas_punto = st.text_input("Notas adicionales (Ej: Llegar 3h antes)")
             if st.form_submit_button("Guardar Punto") and n_punto:
                 ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) VALUES (?, ?, ?, ?)", (n_punto, t_punto, c_punto, notas_punto))
@@ -218,8 +224,23 @@ elif menu == "🚉 Puntos de Tránsito":
             with st.popover("✏️ Editar Punto"):
                 with st.form("form_edit_punto"):
                     nn_punto = st.text_input("Nombre", value=datos_p['Nombre'])
-                    nt_punto = st.selectbox("Tipo", ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro", "Generado Automáticamente"], index=["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro", "Generado Automáticamente"].index(datos_p['Tipo']) if datos_p['Tipo'] in ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro", "Generado Automáticamente"] else 4)
-                    nc_punto = st.text_input("Ciudad/Ubicación", value=datos_p['Ciudad'] if pd.notna(datos_p['Ciudad']) else "")
+                    
+                    # Validación del índice del tipo
+                    tipos_disp = ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro", "Generado Automáticamente"]
+                    idx_tipo = tipos_disp.index(datos_p['Tipo']) if datos_p['Tipo'] in tipos_disp else 4
+                    nt_punto = st.selectbox("Tipo", tipos_disp, index=idx_tipo)
+                    
+                    # Preparar el selectbox de ciudad para la edición
+                    ciudad_actual = datos_p['Ciudad'] if pd.notna(datos_p['Ciudad']) else ""
+                    lista_ciudades_edit = opciones_ciudades.copy()
+                    
+                    # Si el punto tenía una ciudad manual antigua que no está en la lista, la agregamos temporalmente para no perderla
+                    if ciudad_actual and ciudad_actual not in lista_ciudades_edit:
+                        lista_ciudades_edit.append(ciudad_actual)
+                        
+                    idx_ciudad = lista_ciudades_edit.index(ciudad_actual) if ciudad_actual in lista_ciudades_edit else 0
+                    
+                    nc_punto = st.selectbox("Ciudad/Ubicación", lista_ciudades_edit, index=idx_ciudad)
                     nnotas_punto = st.text_input("Notas", value=datos_p['Notas'] if pd.notna(datos_p['Notas']) else "")
                     
                     if st.form_submit_button("Actualizar"):
@@ -229,7 +250,7 @@ elif menu == "🚉 Puntos de Tránsito":
             if st.button("🗑️ Eliminar Punto", type="primary"):
                 ejecutar_query("DELETE FROM Puntos_Transito WHERE id_punto=?", (id_p_sel,))
                 st.rerun()
-
+                
 # --- PESTAÑA 3: TRANSPORTES ---
 elif menu == "🚆 Transportes":
     st.header("Logística y Desplazamientos")
