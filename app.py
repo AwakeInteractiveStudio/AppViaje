@@ -1,85 +1,109 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+import sqlite3
 
-# Configuración básica de la página
+# Configuración básica
 st.set_page_config(page_title="Organizador de Viaje", page_icon="✈️", layout="wide")
 
-# Título principal
-st.title("✈️ Mi Organizador de Viaje Asiático")
+# Función para consultar la base de datos
+def cargar_datos(query):
+    conn = sqlite3.connect("viaje.db")
+    df = pd.read_sql_query(query, conn)
+    conn.close()
+    return df
+
+# Función para ejecutar acciones (insertar, actualizar)
+def ejecutar_query(query, parametros=()):
+    conn = sqlite3.connect("viaje.db")
+    cursor = conn.cursor()
+    cursor.execute(query, parametros)
+    conn.commit()
+    conn.close()
+
+st.title("✈️ Mi Organizador de Viaje")
 st.markdown("---")
 
-# Menú lateral de navegación
+# Menú lateral
 st.sidebar.header("Navegación")
 menu = st.sidebar.radio(
     "Ir a:",
-    ["📅 Itinerario Diario", "📸 Actividades", "🏨 Alojamientos", "🚆 Transportes"]
+    ["🏨 Alojamientos", "🚆 Transportes", "📸 Actividades"]
 )
 
-# --- PESTAÑA 1: ITINERARIO (La vista principal) ---
-if menu == "📅 Itinerario Diario":
-    st.header("Tu Itinerario")
+# --- PESTAÑA 1: ALOJAMIENTOS ---
+if menu == "🏨 Alojamientos":
+    st.header("Mis Hoteles")
     
-    # Datos de prueba basados en tu Excel
-    datos_itinerario = {
-        "Día": ["2027-03-05", "2027-03-06", "2027-03-08", "2027-03-11"],
-        "Lugar": ["Seúl", "Seúl", "Hong Kong", "Zhangjiajie"],
-        "Alojamiento": ["Dongdeamun apartment", "Dongdeamun apartment", "AsiaTravelHouse", "MorningInn Hotel"],
-        "Plan del día": ["Llegada y check-in", "Compras en Myeong-dong", "Vuelo ICN -> HKG", "Tren HKG -> Zhangjiajie"]
-    }
-    df_itinerario = pd.DataFrame(datos_itinerario)
-    
-    # Mostrar como tabla interactiva
-    st.dataframe(df_itinerario, use_container_width=True, hide_index=True)
+    query_hoteles = """
+        SELECT a.nombre AS Hotel, l.nombre AS Ciudad, 
+               a.fecha_hora_checkin AS 'Check-In', 
+               a.fecha_hora_checkout AS 'Check-Out', 
+               a.reservacion_ref AS 'Reserva'
+        FROM Alojamientos a
+        LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar
+    """
+    df_hoteles = cargar_datos(query_hoteles)
+    st.dataframe(df_hoteles, use_container_width=True, hide_index=True)
 
-# --- PESTAÑA 2: ACTIVIDADES ---
+# --- PESTAÑA 2: TRANSPORTES ---
+elif menu == "🚆 Transportes":
+    st.header("Logística y Desplazamientos")
+    
+    query_transportes = """
+        SELECT tipo_transporte AS Tipo, origen AS Origen, destino AS Destino, 
+               fecha_hora_salida AS Salida, fecha_hora_llegada AS Llegada, 
+               reservacion_ref AS Reserva
+        FROM Desplazamientos
+        ORDER BY fecha_hora_salida
+    """
+    df_transportes = cargar_datos(query_transportes)
+    st.dataframe(df_transportes, use_container_width=True, hide_index=True)
+
+# --- PESTAÑA 3: ACTIVIDADES ---
 elif menu == "📸 Actividades":
     st.header("Gestor de Actividades")
     
-    # Formulario para agregar una nueva actividad (Prototipo visual)
+    # Obtener lista de ciudades para el formulario
+    df_lugares = cargar_datos("SELECT id_lugar, nombre FROM Lugares")
+    opciones_lugares = dict(zip(df_lugares['nombre'], df_lugares['id_lugar']))
+    
+    # Formulario para agregar una nueva actividad REAL
     with st.expander("➕ Agregar Nueva Actividad"):
-        col1, col2 = st.columns(2)
-        with col1:
-            st.text_input("Nombre de la actividad")
-            st.selectbox("Lugar", ["Seúl", "Hong Kong", "Zhangjiajie", "Chengdu", "Beijing"])
-        with col2:
-            st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"])
-            st.checkbox("¿Requiere reserva?")
-        st.button("Guardar Actividad")
+        with st.form("form_actividad", clear_on_submit=True):
+            col1, col2 = st.columns(2)
+            with col1:
+                nombre_act = st.text_input("Nombre de la actividad")
+                lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()))
+            with col2:
+                tipo_act = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"])
+                req_reserva = st.checkbox("¿Requiere reserva?")
+                costo = st.text_input("Costo estimado (Ej: ¥100, $50)")
+            
+            submit = st.form_submit_button("Guardar Actividad")
+            
+            if submit and nombre_act:
+                id_lugar = opciones_lugares[lugar_seleccionado]
+                estado = "Pendiente" if req_reserva else "N/A"
+                
+                query_insert = """
+                    INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """
+                ejecutar_query(query_insert, (id_lugar, nombre_act, tipo_act, req_reserva, estado, costo))
+                st.success("¡Actividad guardada correctamente!")
+                st.rerun() # Recarga la página para mostrar el nuevo dato
     
-    # Tabla de actividades existentes
-    st.subheader("Lista de Deseos / Planes")
-    datos_actividades = {
-        "Actividad": ["Muralla China", "Compras cosméticos", "Parque Nacional"],
-        "Lugar": ["Beijing", "Seúl", "Zhangjiajie"],
-        "Reserva": ["Confirmada", "N/A", "Pendiente"],
-        "Costo Est.": ["¥160", "₩50000", "¥220"]
-    }
-    df_actividades = pd.DataFrame(datos_actividades)
+    # Mostrar tabla de actividades
+    st.subheader("Mi Lista de Planes")
+    query_act = """
+        SELECT a.nombre AS Actividad, l.nombre AS Ciudad, a.tipo AS Tipo, 
+               a.estado_reserva AS Reserva, a.costo_estimado AS 'Costo Est.'
+        FROM Actividades a
+        LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar
+    """
+    df_actividades = cargar_datos(query_act)
     
-    # Aplicar color según el estado de la reserva
-    def color_reserva(val):
-        color = '#28a745' if val == 'Confirmada' else '#ffc107' if val == 'Pendiente' else '#6c757d'
-        return f'color: {color}; font-weight: bold;'
-        
-    st.dataframe(df_actividades.style.applymap(color_reserva, subset=['Reserva']), use_container_width=True)
-
-# --- PESTAÑA 3: ALOJAMIENTOS ---
-elif menu == "🏨 Alojamientos":
-    st.header("Mis Hoteles")
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        st.info("**Dongdeamun apartment (Seúl)**\n\nCheck-in: 05-Mar-2027 16:00\n\nCheck-out: 08-Mar-2027 11:00")
-    with col2:
-        st.info("**AsiaTravelHouse (Hong Kong)**\n\nCheck-in: 08-Mar-2027\n\nCheck-out: 11-Mar-2027")
-
-# --- PESTAÑA 4: TRANSPORTES ---
-elif menu == "🚆 Transportes":
-    st.header("Logística y Desplazamientos")
-    st.write("Aquí visualizaremos los vuelos y trenes de forma cronológica.")
-    
-    # Ejemplo de tarjeta de vuelo
-    st.success("✈️ **Vuelo: Seúl -> Hong Kong** | 08-Mar-2027 | 09:00 - 12:00 | Incheon (T2) -> HKG (T1)")
-    # Ejemplo de tarjeta de tren
-    st.warning("🚆 **Tren: Hong Kong -> Zhangjiajie** | 11-Mar-2027 | 08:07 - 14:49 | HK West Kowloon -> ZhangJiajie-Xi")
+    if not df_actividades.empty:
+        st.dataframe(df_actividades, use_container_width=True, hide_index=True)
+    else:
+        st.info("Aún no tienes actividades registradas. ¡Agrega una arriba!")
