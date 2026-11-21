@@ -25,7 +25,6 @@ ejecutar_query("CREATE TABLE IF NOT EXISTS Checklist (id_item INTEGER PRIMARY KE
 try: ejecutar_query("ALTER TABLE Actividades ADD COLUMN fecha TEXT")
 except: pass 
 
-# 1. Crear tabla Puntos_Transito si no existe
 ejecutar_query("""
     CREATE TABLE IF NOT EXISTS Puntos_Transito (
         id_punto INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,12 +35,14 @@ ejecutar_query("""
     )
 """)
 
-# 1.5. Actualización automática: Agregar columnas faltantes si la tabla es de una versión anterior
-for col in ["tipo", "ciudad", "notas"]:
+# Actualización automática: Agregar columnas nuevas a Puntos_Transito y Alojamientos
+for col in ["tipo", "ciudad", "notas", "url_ubicacion"]:
     try: ejecutar_query(f"ALTER TABLE Puntos_Transito ADD COLUMN {col} TEXT")
     except: pass
 
-# 2. Migración automática: Copiar puntos huérfanos de Desplazamientos a Puntos_Transito
+try: ejecutar_query("ALTER TABLE Alojamientos ADD COLUMN url_ubicacion TEXT")
+except: pass
+
 ejecutar_query("""
     INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas)
     SELECT DISTINCT origen, 'Generado Automáticamente', '', '' FROM Desplazamientos
@@ -71,8 +72,6 @@ menu = st.sidebar.radio("Ir a:", ["🗺️ Itinerario Maestro", "🏨 Alojamient
 try:
     df_lugares = cargar_datos("SELECT id_lugar, nombre FROM Lugares")
     opciones_lugares = dict(zip(df_lugares['nombre'], df_lugares['id_lugar']))
-    
-    # Cargar catálogo de puntos de tránsito
     df_puntos = cargar_datos("SELECT nombre FROM Puntos_Transito ORDER BY nombre")
     lista_puntos = [p for p in df_puntos['nombre'].tolist() if p] + ["Otra (Nueva...)"]
 except:
@@ -84,7 +83,7 @@ if menu == "🗺️ Itinerario Maestro":
     st.header("🗺️ Itinerario Maestro")
     
     df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada FROM Desplazamientos")
-    df_hoteles = cargar_datos("SELECT nombre, fecha_hora_checkin, fecha_hora_checkout FROM Alojamientos")
+    df_hoteles = cargar_datos("SELECT nombre, fecha_hora_checkin, fecha_hora_checkout, url_ubicacion FROM Alojamientos")
     df_act = cargar_datos("SELECT nombre, tipo, fecha FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''")
     
     df_trans['fecha_salida'] = df_trans['fecha_hora_salida'].astype(str).str[:10]
@@ -103,19 +102,30 @@ if menu == "🗺️ Itinerario Maestro":
             with st.container():
                 st.subheader(f"📅 {dia}")
                 
+                # Check-ins
+                checkins_hoy = df_hoteles[df_hoteles['fecha_in'] == dia]
+                for _, hotel in checkins_hoy.iterrows():
+                    link = f" [📍 Mapa]({hotel['url_ubicacion']})" if pd.notna(hotel['url_ubicacion']) and hotel['url_ubicacion'] else ""
+                    st.info(f"🏨 **Check-in**: {hotel['nombre']} (A partir de las {str(hotel['fecha_hora_checkin'])[11:16]}){link}")
+                
+                # Hospedaje continuo (NUEVO)
+                estancias = df_hoteles[(df_hoteles['fecha_in'] < dia) & (df_hoteles['fecha_out'] > dia)]
+                for _, hotel in estancias.iterrows():
+                    link = f" [📍 Mapa]({hotel['url_ubicacion']})" if pd.notna(hotel['url_ubicacion']) and hotel['url_ubicacion'] else ""
+                    st.info(f"🛏️ **Hospedaje**: {hotel['nombre']}{link}")
+                
+                # Viajes
                 viajes_hoy = df_trans[df_trans['fecha_salida'] == dia]
                 for _, viaje in viajes_hoy.iterrows():
                     st.warning(f"🚆 **{viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} (Salida: {str(viaje['fecha_hora_salida'])[11:16]})")
                 
-                checkins_hoy = df_hoteles[df_hoteles['fecha_in'] == dia]
-                for _, hotel in checkins_hoy.iterrows():
-                    st.info(f"🏨 **Check-in**: {hotel['nombre']} (A partir de las {str(hotel['fecha_hora_checkin'])[11:16]})")
-                
+                # Actividades
                 acts_hoy = df_act[df_act['fecha'] == dia]
                 for _, act in acts_hoy.iterrows():
                     icono = "🛍️" if act['tipo'] == "Compras" else "🍽️" if act['tipo'] == "Comida" else "🌲" if act['tipo'] == "Naturaleza" else "📸"
                     st.success(f"{icono} **Actividad**: {act['nombre']}")
                 
+                # Check-outs
                 checkouts_hoy = df_hoteles[df_hoteles['fecha_out'] == dia]
                 for _, hotel in checkouts_hoy.iterrows():
                     st.error(f"👋 **Check-out**: {hotel['nombre']} (Antes de las {str(hotel['fecha_hora_checkout'])[11:16]})")
@@ -127,7 +137,7 @@ if menu == "🗺️ Itinerario Maestro":
 # --- PESTAÑA 1: ALOJAMIENTOS ---
 elif menu == "🏨 Alojamientos":
     st.header("Mis Hoteles")
-    # ... [Código idéntico al de la versión anterior para Alojamientos] ...
+    
     with st.expander("➕ Agregar Nuevo Alojamiento"):
         with st.form("form_nuevo_hotel", clear_on_submit=True):
             col1, col2, col3 = st.columns(3)
@@ -139,6 +149,7 @@ elif menu == "🏨 Alojamientos":
                 st.markdown("**Check-In**")
                 f_in = st.date_input("Fecha Entrada")
                 h_in = st.time_input("Hora Entrada", value=time(15, 0))
+                url_hotel = st.text_input("🔗 Enlace de ubicación (Maps)")
             with col3:
                 st.markdown("**Check-Out**")
                 f_out = st.date_input("Fecha Salida")
@@ -147,13 +158,18 @@ elif menu == "🏨 Alojamientos":
             if st.form_submit_button("Guardar Hotel") and nombre_hotel:
                 checkin_str = f"{f_in} {h_in.strftime('%H:%M')}"
                 checkout_str = f"{f_out} {h_out.strftime('%H:%M')}"
-                ejecutar_query("INSERT INTO Alojamientos (id_lugar, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref) VALUES (?, ?, ?, ?, ?)", (opciones_lugares[lugar_sel], nombre_hotel, checkin_str, checkout_str, reserva_ref))
+                ejecutar_query("INSERT INTO Alojamientos (id_lugar, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref, url_ubicacion) VALUES (?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_sel], nombre_hotel, checkin_str, checkout_str, reserva_ref, url_hotel))
                 st.success("Hotel guardado.")
                 st.rerun()
 
-    df_hoteles = cargar_datos("SELECT a.id_alojamiento, a.nombre AS Hotel, l.nombre AS Ciudad, a.fecha_hora_checkin AS 'Check-In', a.fecha_hora_checkout AS 'Check-Out', a.reservacion_ref AS 'Reserva' FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
+    df_hoteles = cargar_datos("SELECT a.id_alojamiento, a.nombre AS Hotel, l.nombre AS Ciudad, a.fecha_hora_checkin AS 'Check-In', a.fecha_hora_checkout AS 'Check-Out', a.url_ubicacion AS 'Enlace Mapa' FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
     if not df_hoteles.empty:
-        st.dataframe(df_hoteles.drop(columns=['id_alojamiento']), use_container_width=True, hide_index=True)
+        st.dataframe(
+            df_hoteles.drop(columns=['id_alojamiento']), 
+            use_container_width=True, 
+            hide_index=True,
+            column_config={"Enlace Mapa": st.column_config.LinkColumn("Enlace Mapa")}
+        )
         st.markdown("---")
         df_hoteles['Etiqueta_Unica'] = df_hoteles['Hotel'] + " - " + df_hoteles['Check-In'].astype(str).str[:10]
         opc_edit_hotel = dict(zip(df_hoteles['Etiqueta_Unica'], df_hoteles['id_alojamiento']))
@@ -175,11 +191,15 @@ elif menu == "🏨 Alojamientos":
                     with col_f2:
                         nf_out = st.date_input("Nueva Fecha Out", value=d_out)
                         nt_out = st.time_input("Nueva Hora Out", value=t_out)
-                    n_res_h = st.text_input("Reserva", value=datos_h['Reserva'] if pd.notna(datos_h['Reserva']) else "")
+                    
+                    # Cargar URL existente para edición, evitando errores si es nulo
+                    url_actual = df_hoteles.loc[df_hoteles['id_alojamiento'] == id_h_sel, 'Enlace Mapa'].values[0]
+                    n_url_h = st.text_input("🔗 Enlace de ubicación (Maps)", value=url_actual if pd.notna(url_actual) else "")
+                    
                     if st.form_submit_button("Actualizar"):
                         new_checkin = f"{nf_in} {nt_in.strftime('%H:%M')}"
                         new_checkout = f"{nf_out} {nt_out.strftime('%H:%M')}"
-                        ejecutar_query("UPDATE Alojamientos SET nombre=?, fecha_hora_checkin=?, fecha_hora_checkout=?, reservacion_ref=? WHERE id_alojamiento=?", (n_nom_h, new_checkin, new_checkout, n_res_h, id_h_sel))
+                        ejecutar_query("UPDATE Alojamientos SET nombre=?, fecha_hora_checkin=?, fecha_hora_checkout=?, url_ubicacion=? WHERE id_alojamiento=?", (n_nom_h, new_checkin, new_checkout, n_url_h, id_h_sel))
                         st.rerun()
         with col_del_h:
             if st.button("🗑️ Eliminar Hotel", type="primary"):
@@ -190,10 +210,9 @@ elif menu == "🏨 Alojamientos":
 elif menu == "🚉 Puntos de Tránsito":
     st.header("Gestor de Estaciones y Aeropuertos")
     
-    # Preparamos la lista de ciudades disponibles
     opciones_ciudades = list(opciones_lugares.keys())
     if not opciones_ciudades:
-        opciones_ciudades = [""] # Por si aún no hay lugares registrados en la BD
+        opciones_ciudades = [""]
 
     with st.expander("➕ Agregar Nuevo Punto de Tránsito"):
         with st.form("form_nuevo_punto", clear_on_submit=True):
@@ -201,18 +220,23 @@ elif menu == "🚉 Puntos de Tránsito":
             with c1:
                 n_punto = st.text_input("Nombre (Ej: Incheon T1, Estación Central)")
                 t_punto = st.selectbox("Tipo", ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro"])
+                url_punto = st.text_input("🔗 Enlace de ubicación (Maps)")
             with c2:
-                # Ahora es un selectbox basado en tus Lugares
                 c_punto = st.selectbox("Ciudad/Ubicación", opciones_ciudades)
                 notas_punto = st.text_input("Notas adicionales (Ej: Llegar 3h antes)")
             if st.form_submit_button("Guardar Punto") and n_punto:
-                ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) VALUES (?, ?, ?, ?)", (n_punto, t_punto, c_punto, notas_punto))
+                ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas, url_ubicacion) VALUES (?, ?, ?, ?, ?)", (n_punto, t_punto, c_punto, notas_punto, url_punto))
                 st.success("Punto guardado.")
                 st.rerun()
 
-    df_p = cargar_datos("SELECT id_punto, nombre AS Nombre, tipo AS Tipo, ciudad AS Ciudad, notas AS Notas FROM Puntos_Transito ORDER BY nombre")
+    df_p = cargar_datos("SELECT id_punto, nombre AS Nombre, tipo AS Tipo, ciudad AS Ciudad, notas AS Notas, url_ubicacion AS 'Enlace Mapa' FROM Puntos_Transito ORDER BY nombre")
     if not df_p.empty:
-        st.dataframe(df_p.drop(columns=['id_punto']), use_container_width=True, hide_index=True)
+        st.dataframe(
+            df_p.drop(columns=['id_punto']), 
+            use_container_width=True, 
+            hide_index=True,
+            column_config={"Enlace Mapa": st.column_config.LinkColumn("Enlace Mapa")}
+        )
         st.markdown("---")
         opc_edit_p = dict(zip(df_p['Nombre'] + " (" + df_p['Tipo'] + ")", df_p['id_punto']))
         p_sel = st.selectbox("Selecciona un punto a gestionar:", list(opc_edit_p.keys()))
@@ -225,26 +249,22 @@ elif menu == "🚉 Puntos de Tránsito":
                 with st.form("form_edit_punto"):
                     nn_punto = st.text_input("Nombre", value=datos_p['Nombre'])
                     
-                    # Validación del índice del tipo
                     tipos_disp = ["Aeropuerto", "Estación de Tren", "Estación de Autobús", "Puerto", "Otro", "Generado Automáticamente"]
                     idx_tipo = tipos_disp.index(datos_p['Tipo']) if datos_p['Tipo'] in tipos_disp else 4
                     nt_punto = st.selectbox("Tipo", tipos_disp, index=idx_tipo)
                     
-                    # Preparar el selectbox de ciudad para la edición
                     ciudad_actual = datos_p['Ciudad'] if pd.notna(datos_p['Ciudad']) else ""
                     lista_ciudades_edit = opciones_ciudades.copy()
-                    
-                    # Si el punto tenía una ciudad manual antigua que no está en la lista, la agregamos temporalmente para no perderla
                     if ciudad_actual and ciudad_actual not in lista_ciudades_edit:
                         lista_ciudades_edit.append(ciudad_actual)
-                        
                     idx_ciudad = lista_ciudades_edit.index(ciudad_actual) if ciudad_actual in lista_ciudades_edit else 0
                     
                     nc_punto = st.selectbox("Ciudad/Ubicación", lista_ciudades_edit, index=idx_ciudad)
                     nnotas_punto = st.text_input("Notas", value=datos_p['Notas'] if pd.notna(datos_p['Notas']) else "")
+                    nurl_punto = st.text_input("🔗 Enlace de ubicación", value=datos_p['Enlace Mapa'] if pd.notna(datos_p['Enlace Mapa']) else "")
                     
                     if st.form_submit_button("Actualizar"):
-                        ejecutar_query("UPDATE Puntos_Transito SET nombre=?, tipo=?, ciudad=?, notas=? WHERE id_punto=?", (nn_punto, nt_punto, nc_punto, nnotas_punto, id_p_sel))
+                        ejecutar_query("UPDATE Puntos_Transito SET nombre=?, tipo=?, ciudad=?, notas=?, url_ubicacion=? WHERE id_punto=?", (nn_punto, nt_punto, nc_punto, nnotas_punto, nurl_punto, id_p_sel))
                         st.rerun()
         with col_del_p:
             if st.button("🗑️ Eliminar Punto", type="primary"):
