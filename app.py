@@ -5,13 +5,7 @@ from datetime import datetime, timedelta, date, time
 
 st.set_page_config(page_title="Organizador de Viaje", page_icon="✈️", layout="wide")
 
-# --- FUNCIONES DE BASE DE DATOS Y AYUDANTES ---
-def cargar_datos(query, parametros=()):
-    conn = sqlite3.connect("viaje.db")
-    df = pd.read_sql_query(query, conn, params=parametros)
-    conn.close()
-    return df
-
+# --- FUNCIONES DE BASE DE DATOS Y CONFIGURACIÓN ---
 def ejecutar_query(query, parametros=()):
     conn = sqlite3.connect("viaje.db")
     cursor = conn.cursor()
@@ -19,8 +13,18 @@ def ejecutar_query(query, parametros=()):
     conn.commit()
     conn.close()
 
+def cargar_datos(query, parametros=()):
+    conn = sqlite3.connect("viaje.db")
+    df = pd.read_sql_query(query, conn, params=parametros)
+    conn.close()
+    return df
+
+# Actualizaciones automáticas de la base de datos (se ejecutan sin borrar datos)
+ejecutar_query("CREATE TABLE IF NOT EXISTS Checklist (id_item INTEGER PRIMARY KEY AUTOINCREMENT, categoria TEXT, item TEXT, completado INTEGER DEFAULT 0)")
+try: ejecutar_query("ALTER TABLE Actividades ADD COLUMN fecha TEXT")
+except: pass # Si la columna ya existe, ignora el error
+
 def parse_datetime(dt_str):
-    """Convierte un string de fecha/hora de la BD en objetos date y time separados para la UI"""
     if pd.isna(dt_str) or not dt_str or str(dt_str).strip() == "":
         return date.today(), time(12, 0)
     try:
@@ -32,15 +36,15 @@ def parse_datetime(dt_str):
 st.title("✈️ Mi Organizador de Viaje")
 st.markdown("---")
 
-menu = st.sidebar.radio("Ir a:", ["🗺️ Itinerario Maestro", "🏨 Alojamientos", "🚆 Transportes", "📸 Actividades"])
+menu = st.sidebar.radio("Ir a:", ["🗺️ Itinerario Maestro", "🏨 Alojamientos", "🚆 Transportes", "📸 Actividades", "📋 Documentos y Checklist", "💰 Presupuesto"])
 
 # Cargar catálogos comunes
 try:
     df_lugares = cargar_datos("SELECT id_lugar, nombre FROM Lugares")
     opciones_lugares = dict(zip(df_lugares['nombre'], df_lugares['id_lugar']))
     
-    # Cargar todos los puntos de tránsito para el autocompletado
-    df_puntos = cargar_datos("SELECT DISTINCT nombre FROM Puntos_Transito UNION SELECT DISTINCT origen FROM Desplazamientos UNION SELECT DISTINCT destino FROM Desplazamientos")
+    # Extraer puntos de tránsito reales usados en los desplazamientos
+    df_puntos = cargar_datos("SELECT DISTINCT origen AS nombre FROM Desplazamientos UNION SELECT DISTINCT destino AS nombre FROM Desplazamientos")
     lista_puntos = [p for p in df_puntos['nombre'].tolist() if p] + ["Otra (Nueva...)"]
 except:
     opciones_lugares = {}
@@ -52,13 +56,14 @@ if menu == "🗺️ Itinerario Maestro":
     
     df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada FROM Desplazamientos")
     df_hoteles = cargar_datos("SELECT nombre, fecha_hora_checkin, fecha_hora_checkout FROM Alojamientos")
+    df_act = cargar_datos("SELECT nombre, tipo, fecha FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''")
     
     df_trans['fecha_salida'] = df_trans['fecha_hora_salida'].astype(str).str[:10]
     df_hoteles['fecha_in'] = df_hoteles['fecha_hora_checkin'].astype(str).str[:10]
     df_hoteles['fecha_out'] = df_hoteles['fecha_hora_checkout'].astype(str).str[:10]
     
-    todas_las_fechas_crudas = df_trans['fecha_salida'].tolist() + df_hoteles['fecha_in'].tolist() + df_hoteles['fecha_out'].tolist()
-    fechas_limpias = [f for f in todas_las_fechas_crudas if isinstance(f, str) and len(f) == 10 and f.startswith("20")]
+    todas_las_fechas = df_trans['fecha_salida'].tolist() + df_hoteles['fecha_in'].tolist() + df_hoteles['fecha_out'].tolist() + df_act['fecha'].tolist()
+    fechas_limpias = [f for f in todas_las_fechas if isinstance(f, str) and len(f) == 10 and f.startswith("20")]
     
     if fechas_limpias:
         min_date = datetime.strptime(min(fechas_limpias), "%Y-%m-%d")
@@ -69,25 +74,30 @@ if menu == "🗺️ Itinerario Maestro":
             with st.container():
                 st.subheader(f"📅 {dia}")
                 
+                # 1. Transportes
                 viajes_hoy = df_trans[df_trans['fecha_salida'] == dia]
                 for _, viaje in viajes_hoy.iterrows():
                     st.warning(f"🚆 **{viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} (Salida: {str(viaje['fecha_hora_salida'])[11:16]})")
                 
+                # 2. Check-ins
                 checkins_hoy = df_hoteles[df_hoteles['fecha_in'] == dia]
                 for _, hotel in checkins_hoy.iterrows():
                     st.info(f"🏨 **Check-in**: {hotel['nombre']} (A partir de las {str(hotel['fecha_hora_checkin'])[11:16]})")
                 
-                estancias = df_hoteles[(df_hoteles['fecha_in'] < dia) & (df_hoteles['fecha_out'] > dia)]
-                for _, hotel in estancias.iterrows():
-                    st.success(f"🛏️ **Hospedaje**: Noche en {hotel['nombre']}")
+                # 3. Actividades (NUEVO)
+                acts_hoy = df_act[df_act['fecha'] == dia]
+                for _, act in acts_hoy.iterrows():
+                    icono = "🛍️" if act['tipo'] == "Compras" else "🍽️" if act['tipo'] == "Comida" else "🌲" if act['tipo'] == "Naturaleza" else "📸"
+                    st.success(f"{icono} **Actividad**: {act['nombre']}")
                 
+                # 4. Check-outs
                 checkouts_hoy = df_hoteles[df_hoteles['fecha_out'] == dia]
                 for _, hotel in checkouts_hoy.iterrows():
                     st.error(f"👋 **Check-out**: {hotel['nombre']} (Antes de las {str(hotel['fecha_hora_checkout'])[11:16]})")
                 
                 st.markdown("---")
     else:
-        st.info("Agrega fechas en tus alojamientos y transportes para generar el itinerario.")
+        st.info("Agrega fechas a tus registros para generar el itinerario.")
 
 # --- PESTAÑA 1: ALOJAMIENTOS ---
 elif menu == "🏨 Alojamientos":
@@ -116,13 +126,16 @@ elif menu == "🏨 Alojamientos":
                 st.success("Hotel guardado.")
                 st.rerun()
 
-    query_hoteles = "SELECT a.id_alojamiento, a.nombre AS Hotel, l.nombre AS Ciudad, a.fecha_hora_checkin AS 'Check-In', a.fecha_hora_checkout AS 'Check-Out', a.reservacion_ref AS 'Reserva' FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar"
-    df_hoteles = cargar_datos(query_hoteles)
+    df_hoteles = cargar_datos("SELECT a.id_alojamiento, a.nombre AS Hotel, l.nombre AS Ciudad, a.fecha_hora_checkin AS 'Check-In', a.fecha_hora_checkout AS 'Check-Out', a.reservacion_ref AS 'Reserva' FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
     
     if not df_hoteles.empty:
         st.dataframe(df_hoteles.drop(columns=['id_alojamiento']), use_container_width=True, hide_index=True)
         st.markdown("---")
-        opc_edit_hotel = dict(zip(df_hoteles['Hotel'] + " (" + df_hoteles['Ciudad'] + ")", df_hoteles['id_alojamiento']))
+        
+        # CORRECCIÓN: Etiqueta única combinando Nombre y Fecha
+        df_hoteles['Etiqueta_Unica'] = df_hoteles['Hotel'] + " - " + df_hoteles['Check-In'].astype(str).str[:10]
+        opc_edit_hotel = dict(zip(df_hoteles['Etiqueta_Unica'], df_hoteles['id_alojamiento']))
+        
         hotel_sel = st.selectbox("Selecciona un hotel a gestionar:", list(opc_edit_hotel.keys()))
         id_h_sel = opc_edit_hotel[hotel_sel]
         datos_h = df_hoteles[df_hoteles['id_alojamiento'] == id_h_sel].iloc[0]
@@ -135,7 +148,6 @@ elif menu == "🏨 Alojamientos":
                     d_out, t_out = parse_datetime(datos_h['Check-Out'])
                     
                     n_nom_h = st.text_input("Nombre", value=datos_h['Hotel'])
-                    
                     col_f1, col_f2 = st.columns(2)
                     with col_f1:
                         nf_in = st.date_input("Nueva Fecha In", value=d_in)
@@ -143,7 +155,6 @@ elif menu == "🏨 Alojamientos":
                     with col_f2:
                         nf_out = st.date_input("Nueva Fecha Out", value=d_out)
                         nt_out = st.time_input("Nueva Hora Out", value=t_out)
-                        
                     n_res_h = st.text_input("Reserva", value=datos_h['Reserva'] if pd.notna(datos_h['Reserva']) else "")
                     
                     if st.form_submit_button("Actualizar"):
@@ -155,7 +166,6 @@ elif menu == "🏨 Alojamientos":
         with col_del_h:
             if st.button("🗑️ Eliminar Hotel", type="primary"):
                 ejecutar_query("DELETE FROM Alojamientos WHERE id_alojamiento=?", (id_h_sel,))
-                st.error("Hotel eliminado.")
                 st.rerun()
 
 # --- PESTAÑA 2: TRANSPORTES ---
@@ -170,13 +180,13 @@ elif menu == "🚆 Transportes":
                 res_trans = st.text_input("Reserva (Opcional)")
             with col2:
                 st.markdown("**Origen**")
-                origen_sel = st.selectbox("Desde", lista_puntos, key="orig_sel")
+                origen_sel = st.selectbox("Desde", lista_puntos)
                 origen_manual = st.text_input("Escribe el origen (si elegiste 'Otra')")
                 f_salida = st.date_input("Fecha Salida")
                 h_salida = st.time_input("Hora Salida", value=time(8, 0))
             with col3:
                 st.markdown("**Destino**")
-                destino_sel = st.selectbox("Hacia", lista_puntos, key="dest_sel")
+                destino_sel = st.selectbox("Hacia", lista_puntos)
                 destino_manual = st.text_input("Escribe el destino (si elegiste 'Otra')")
                 f_llegada = st.date_input("Fecha Llegada")
                 h_llegada = st.time_input("Hora Llegada", value=time(12, 0))
@@ -184,16 +194,13 @@ elif menu == "🚆 Transportes":
             if st.form_submit_button("Guardar Transporte"):
                 origen_final = origen_manual if origen_sel == "Otra (Nueva...)" else origen_sel
                 destino_final = destino_manual if destino_sel == "Otra (Nueva...)" else destino_sel
-                
                 if origen_final and destino_final:
                     salida_str = f"{f_salida} {h_salida.strftime('%H:%M')}"
                     llegada_str = f"{f_llegada} {h_llegada.strftime('%H:%M')}"
                     ejecutar_query("INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref) VALUES (?, ?, ?, ?, ?, ?)", (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans))
-                    st.success("Transporte guardado.")
                     st.rerun()
 
-    query_trans = "SELECT id_desplazamiento, tipo_transporte AS Tipo, origen AS Origen, destino AS Destino, fecha_hora_salida AS Salida, fecha_hora_llegada AS Llegada, reservacion_ref AS Reserva FROM Desplazamientos ORDER BY fecha_hora_salida"
-    df_trans = cargar_datos(query_trans)
+    df_trans = cargar_datos("SELECT id_desplazamiento, tipo_transporte AS Tipo, origen AS Origen, destino AS Destino, fecha_hora_salida AS Salida, fecha_hora_llegada AS Llegada, reservacion_ref AS Reserva FROM Desplazamientos ORDER BY fecha_hora_salida")
     
     if not df_trans.empty:
         st.dataframe(df_trans.drop(columns=['id_desplazamiento']), use_container_width=True, hide_index=True)
@@ -210,79 +217,126 @@ elif menu == "🚆 Transportes":
                     d_sal, t_sal = parse_datetime(datos_t['Salida'])
                     d_lle, t_lle = parse_datetime(datos_t['Llegada'])
                     
-                    n_tip_t = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"], index=["Vuelo", "Tren", "Tren Nocturno", "Autobús"].index(datos_t['Tipo']) if datos_t['Tipo'] in ["Vuelo", "Tren", "Tren Nocturno", "Autobús"] else 0)
-                    
+                    n_tip_t = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"], index=["Vuelo", "Tren", "Tren Nocturno", "Autobús"].index(datos_t['Tipo']))
                     c1, c2 = st.columns(2)
                     with c1:
-                        n_ori_t = st.text_input("Origen", value=datos_t['Origen'])
+                        ori_idx = lista_puntos.index(datos_t['Origen']) if datos_t['Origen'] in lista_puntos else len(lista_puntos)-1
+                        n_ori_sel = st.selectbox("Origen", lista_puntos, index=ori_idx)
+                        n_ori_man = st.text_input("Origen Manual", value=datos_t['Origen'] if n_ori_sel == "Otra (Nueva...)" else "")
                         nf_sal = st.date_input("Fecha Salida", value=d_sal)
                         nt_sal = st.time_input("Hora Salida", value=t_sal)
                     with c2:
-                        n_des_t = st.text_input("Destino", value=datos_t['Destino'])
+                        des_idx = lista_puntos.index(datos_t['Destino']) if datos_t['Destino'] in lista_puntos else len(lista_puntos)-1
+                        n_des_sel = st.selectbox("Destino", lista_puntos, index=des_idx)
+                        n_des_man = st.text_input("Destino Manual", value=datos_t['Destino'] if n_des_sel == "Otra (Nueva...)" else "")
                         nf_lle = st.date_input("Fecha Llegada", value=d_lle)
                         nt_lle = st.time_input("Hora Llegada", value=t_lle)
-                        
+                    
                     n_res_t = st.text_input("Reserva", value=datos_t['Reserva'] if pd.notna(datos_t['Reserva']) else "")
                     
                     if st.form_submit_button("Actualizar"):
+                        final_ori = n_ori_man if n_ori_sel == "Otra (Nueva...)" else n_ori_sel
+                        final_des = n_des_man if n_des_sel == "Otra (Nueva...)" else n_des_sel
                         n_sal_str = f"{nf_sal} {nt_sal.strftime('%H:%M')}"
                         n_lle_str = f"{nf_lle} {nt_lle.strftime('%H:%M')}"
-                        ejecutar_query("UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, reservacion_ref=? WHERE id_desplazamiento=?", (n_tip_t, n_ori_t, n_des_t, n_sal_str, n_lle_str, n_res_t, id_t_sel))
-                        st.success("Transporte actualizado.")
+                        ejecutar_query("UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, reservacion_ref=? WHERE id_desplazamiento=?", (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_res_t, id_t_sel))
                         st.rerun()
         with col_del_t:
             if st.button("🗑️ Eliminar Transporte", type="primary"):
                 ejecutar_query("DELETE FROM Desplazamientos WHERE id_desplazamiento=?", (id_t_sel,))
-                st.error("Transporte eliminado.")
                 st.rerun()
 
-# --- PESTAÑA 3: ACTIVIDADES (Sin cambios) ---
+# --- PESTAÑA 3: ACTIVIDADES ---
 elif menu == "📸 Actividades":
     st.header("Gestor de Actividades")
-    # ... [El código de actividades se mantiene exactamente igual] ...
+    
     with st.expander("➕ Agregar Nueva Actividad"):
         with st.form("form_nueva_actividad", clear_on_submit=True):
             col1, col2 = st.columns(2)
             with col1:
                 nombre_act = st.text_input("Nombre de la actividad")
-                lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()), key="nuevo_lugar")
+                lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()))
+                f_act = st.date_input("Fecha Planeada (Aparecerá en el Itinerario)")
             with col2:
-                tipo_act = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"], key="nuevo_tipo")
-                req_reserva = st.checkbox("¿Requiere reserva?", key="nuevo_req")
-                costo = st.text_input("Costo estimado (Ej: ¥100, $50)", key="nuevo_costo")
+                tipo_act = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"])
+                req_reserva = st.checkbox("¿Requiere reserva?")
+                costo = st.text_input("Costo estimado (Ej: ¥100, $50)")
             
             if st.form_submit_button("Guardar Actividad") and nombre_act:
                 estado = "Pendiente" if req_reserva else "N/A"
-                ejecutar_query("INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado) VALUES (?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_seleccionado], nombre_act, tipo_act, req_reserva, estado, costo))
-                st.success("Actividad guardada.")
+                ejecutar_query("INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha) VALUES (?, ?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_seleccionado], nombre_act, tipo_act, req_reserva, estado, costo, str(f_act)))
                 st.rerun()
 
-    query_act = "SELECT a.id_actividad, a.nombre AS Actividad, l.nombre AS Ciudad, a.tipo AS Tipo, a.estado_reserva AS Reserva, a.costo_estimado AS 'Costo Est.' FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar"
-    df_actividades = cargar_datos(query_act)
+    df_act = cargar_datos("SELECT a.id_actividad, a.nombre AS Actividad, l.nombre AS Ciudad, a.fecha AS Fecha, a.tipo AS Tipo, a.estado_reserva AS Reserva, a.costo_estimado AS 'Costo Est.' FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
     
-    if not df_actividades.empty:
-        st.dataframe(df_actividades.drop(columns=['id_actividad']), use_container_width=True, hide_index=True)
+    if not df_act.empty:
+        st.dataframe(df_act.drop(columns=['id_actividad']), use_container_width=True, hide_index=True)
         st.markdown("---")
-        opciones_editar = dict(zip(df_actividades['Actividad'] + " (" + df_actividades['Ciudad'] + ")", df_actividades['id_actividad']))
-        actividad_seleccionada = st.selectbox("Selecciona una actividad a gestionar:", list(opciones_editar.keys()))
-        id_seleccionado = opciones_editar[actividad_seleccionada]
+        opc_edit = dict(zip(df_act['Actividad'] + " (" + df_act['Ciudad'] + ")", df_act['id_actividad']))
+        act_sel = st.selectbox("Selecciona una actividad a gestionar:", list(opc_edit.keys()))
+        id_sel = opc_edit[act_sel]
         
         col_edit, col_del = st.columns([3, 1])
         with col_edit:
             with st.popover("✏️ Editar Actividad"):
                 with st.form("form_editar_actividad"):
-                    datos_actuales = df_actividades[df_actividades['id_actividad'] == id_seleccionado].iloc[0]
-                    nuevo_nombre = st.text_input("Nombre", value=datos_actuales['Actividad'])
-                    nuevo_tipo = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"], index=["Atracción", "Compras", "Comida", "Naturaleza"].index(datos_actuales['Tipo']))
-                    nuevo_estado = st.selectbox("Estado Reserva", ["N/A", "Pendiente", "Confirmada"], index=["N/A", "Pendiente", "Confirmada"].index(datos_actuales['Reserva']))
-                    nuevo_costo = st.text_input("Costo Estimado", value=datos_actuales['Costo Est.'] if pd.notna(datos_actuales['Costo Est.']) else "")
+                    d_act = df_act[df_act['id_actividad'] == id_sel].iloc[0]
+                    n_nom = st.text_input("Nombre", value=d_act['Actividad'])
+                    try: val_f = datetime.strptime(d_act['Fecha'], "%Y-%m-%d").date() if pd.notna(d_act['Fecha']) and d_act['Fecha'] else date.today()
+                    except: val_f = date.today()
+                    n_f = st.date_input("Fecha", value=val_f)
+                    n_tip = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"], index=["Atracción", "Compras", "Comida", "Naturaleza"].index(d_act['Tipo']))
+                    n_est = st.selectbox("Estado Reserva", ["N/A", "Pendiente", "Confirmada"], index=["N/A", "Pendiente", "Confirmada"].index(d_act['Reserva']))
+                    n_cos = st.text_input("Costo Estimado", value=d_act['Costo Est.'] if pd.notna(d_act['Costo Est.']) else "")
+                    
                     if st.form_submit_button("Actualizar"):
-                        ejecutar_query("UPDATE Actividades SET nombre = ?, tipo = ?, estado_reserva = ?, costo_estimado = ? WHERE id_actividad = ?", (nuevo_nombre, nuevo_tipo, nuevo_estado, nuevo_costo, id_seleccionado))
-                        st.success("Actualizado correctamente.")
+                        ejecutar_query("UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=? WHERE id_actividad=?", (n_nom, str(n_f), n_tip, n_est, n_cos, id_sel))
                         st.rerun()
-        
         with col_del:
             if st.button("🗑️ Eliminar Actividad", type="primary"):
-                ejecutar_query("DELETE FROM Actividades WHERE id_actividad = ?", (id_seleccionado,))
-                st.error(f"'{actividad_seleccionada}' ha sido eliminada.")
+                ejecutar_query("DELETE FROM Actividades WHERE id_actividad = ?", (id_sel,))
                 st.rerun()
+
+# --- PESTAÑA 4: CHECKLIST Y DOCUMENTOS ---
+elif menu == "📋 Documentos y Checklist":
+    st.header("📋 Tareas Previas y Documentos")
+    st.write("Controla pasaportes, visas, vacunas o cualquier preparativo antes de volar.")
+    
+    with st.form("nuevo_item_checklist", clear_on_submit=True):
+        c1, c2, c3 = st.columns([2, 3, 1])
+        with c1: cat_check = st.selectbox("Categoría", ["Documento", "Equipaje", "Salud", "Trámite"])
+        with c2: item_check = st.text_input("Descripción (Ej: Renovar pasaporte)")
+        with c3: st.markdown("<br>", unsafe_allow_html=True); submit_check = st.form_submit_button("Agregar")
+        
+        if submit_check and item_check:
+            ejecutar_query("INSERT INTO Checklist (categoria, item) VALUES (?, ?)", (cat_check, item_check))
+            st.rerun()
+            
+    df_check = cargar_datos("SELECT id_item, categoria, item, completado FROM Checklist ORDER BY completado ASC, categoria")
+    
+    if not df_check.empty:
+        for idx, row in df_check.iterrows():
+            col_ch, col_txt, col_del = st.columns([0.5, 4, 0.5])
+            with col_ch:
+                is_done = st.checkbox("", value=bool(row['completado']), key=f"chk_{row['id_item']}")
+                if is_done != bool(row['completado']):
+                    ejecutar_query("UPDATE Checklist SET completado=? WHERE id_item=?", (int(is_done), row['id_item']))
+                    st.rerun()
+            with col_txt:
+                if is_done: st.markdown(f"~~[{row['categoria']}] {row['item']}~~")
+                else: st.markdown(f"**[{row['categoria']}]** {row['item']}")
+            with col_del:
+                if st.button("❌", key=f"del_{row['id_item']}"):
+                    ejecutar_query("DELETE FROM Checklist WHERE id_item=?", (row['id_item'],))
+                    st.rerun()
+
+# --- PESTAÑA 5: PRESUPUESTO ---
+elif menu == "💰 Presupuesto":
+    st.header("💰 Resumen de Gastos")
+    st.write("Aquí consolidaremos todos los costos en próximas actualizaciones. Por ahora, aquí tienes el resumen de las Actividades estimadas:")
+    
+    df_act_costos = cargar_datos("SELECT nombre, costo_estimado FROM Actividades WHERE costo_estimado IS NOT NULL AND costo_estimado != ''")
+    if not df_act_costos.empty:
+        st.dataframe(df_act_costos, use_container_width=True, hide_index=True)
+    else:
+        st.info("No has asignado costos a tus actividades aún.")
