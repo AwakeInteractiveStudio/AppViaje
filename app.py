@@ -27,6 +27,22 @@ ejecutar_query("CREATE TABLE IF NOT EXISTS Lugares (id_lugar INTEGER PRIMARY KEY
 try: ejecutar_query("ALTER TABLE Lugares ADD COLUMN pais TEXT")
 except: pass
 
+# Actualización para zonas horarias en transportes
+for col in ["zona_horaria_origen", "zona_horaria_destino"]:
+    try: ejecutar_query(f"ALTER TABLE Desplazamientos ADD COLUMN {col} TEXT")
+    except: pass
+
+# Crear tabla Presupuesto si no existe (con estructura para el dashboard)
+ejecutar_query("""
+    CREATE TABLE IF NOT EXISTS Presupuesto (
+        id_gasto INTEGER PRIMARY KEY AUTOINCREMENT,
+        categoria TEXT,
+        concepto TEXT,
+        monto REAL,
+        divisa TEXT
+    )
+""")
+
 try: ejecutar_query("ALTER TABLE Actividades ADD COLUMN fecha TEXT")
 except: pass 
 
@@ -85,7 +101,7 @@ except:
 if menu == "🗺️ Itinerario Maestro":
     st.header("🗺️ Itinerario Maestro")
     
-    df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, url_documento FROM Desplazamientos")
+    df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, url_documento, zona_horaria_origen, zona_horaria_destino FROM Desplazamientos")
     df_hoteles = cargar_datos("SELECT nombre, fecha_hora_checkin, fecha_hora_checkout, url_ubicacion, url_documento FROM Alojamientos")
     df_act = cargar_datos("SELECT nombre, tipo, fecha FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''")
     
@@ -120,8 +136,14 @@ if menu == "🗺️ Itinerario Maestro":
                 viajes_hoy = df_trans[df_trans['fecha_salida'] == dia]
                 for _, viaje in viajes_hoy.iterrows():
                     link_doc = f" [📄 Boleto]({viaje['url_documento']})" if pd.notna(viaje['url_documento']) and viaje['url_documento'] else ""
-                    st.warning(f"🚆 **{viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} (Salida: {str(viaje['fecha_hora_salida'])[11:16]}){link_doc}")
-                
+                    zh_o = f" {viaje['zona_horaria_origen']}" if pd.notna(viaje['zona_horaria_origen']) and viaje['zona_horaria_origen'] else ""
+                    zh_d = f" {viaje['zona_horaria_destino']}" if pd.notna(viaje['zona_horaria_destino']) and viaje['zona_horaria_destino'] else ""
+                    
+                    hora_salida = str(viaje['fecha_hora_salida'])[11:16]
+                    hora_llegada = str(viaje['fecha_hora_llegada'])[11:16]
+                    
+                    st.warning(f"🚆 **{viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} (Salida: {hora_salida}{zh_o} - Llegada: {hora_llegada}{zh_d}){link_doc}")      
+
                 acts_hoy = df_act[df_act['fecha'] == dia]
                 for _, act in acts_hoy.iterrows():
                     icono = "🛍️" if act['tipo'] == "Compras" else "🍽️" if act['tipo'] == "Comida" else "🌲" if act['tipo'] == "Naturaleza" else "📸"
@@ -315,6 +337,7 @@ elif menu == "🚆 Transportes":
     
     with st.expander("➕ Agregar Nuevo Transporte"):
         with st.form("form_nuevo_transporte", clear_on_submit=True):
+# DENTRO DEL FORMULARIO DE NUEVO TRANSPORTE:
             col1, col2, col3 = st.columns(3)
             with col1:
                 tipo_trans = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"])
@@ -326,25 +349,24 @@ elif menu == "🚆 Transportes":
                 origen_manual = st.text_input("Escribe el origen (si elegiste 'Otra')")
                 f_salida = st.date_input("Fecha Salida")
                 h_salida = st.time_input("Hora Salida", value=time(8, 0))
+                zh_origen = st.text_input("Huso Horario Origen (Ej: CDMX, UTC-6)")
             with col3:
                 st.markdown("**Destino**")
                 destino_sel = st.selectbox("Hacia", lista_puntos)
                 destino_manual = st.text_input("Escribe el destino (si elegiste 'Otra')")
                 f_llegada = st.date_input("Fecha Llegada")
                 h_llegada = st.time_input("Hora Llegada", value=time(12, 0))
+                zh_destino = st.text_input("Huso Horario Destino (Ej: Tokio, UTC+9)")
             
             if st.form_submit_button("Guardar Transporte"):
+                # (Mantienes tu lógica de origen_final y destino_final)
                 origen_final = origen_manual if origen_sel == "Otra (Nueva...)" else origen_sel
                 destino_final = destino_manual if destino_sel == "Otra (Nueva...)" else destino_sel
                 if origen_final and destino_final:
-                    if origen_sel == "Otra (Nueva...)":
-                        ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) SELECT ?, 'Añadido desde Transportes', '', '' WHERE NOT EXISTS (SELECT 1 FROM Puntos_Transito WHERE nombre = ?)", (origen_final, origen_final))
-                    if destino_sel == "Otra (Nueva...)":
-                        ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) SELECT ?, 'Añadido desde Transportes', '', '' WHERE NOT EXISTS (SELECT 1 FROM Puntos_Transito WHERE nombre = ?)", (destino_final, destino_final))
-
+                    # (Mantienes tus INSERTS de Puntos de Transito)
                     salida_str = f"{f_salida} {h_salida.strftime('%H:%M')}"
                     llegada_str = f"{f_llegada} {h_llegada.strftime('%H:%M')}"
-                    ejecutar_query("INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?)", (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans, url_doc_trans))
+                    ejecutar_query("INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref, url_documento, zona_horaria_origen, zona_horaria_destino) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans, url_doc_trans, zh_origen, zh_destino))
                     st.rerun()
 
     df_trans = cargar_datos("SELECT id_desplazamiento, tipo_transporte AS Tipo, origen AS Origen, destino AS Destino, fecha_hora_salida AS Salida, fecha_hora_llegada AS Llegada, url_documento AS Documento FROM Desplazamientos ORDER BY fecha_hora_salida")
@@ -375,12 +397,14 @@ elif menu == "🚆 Transportes":
                         n_ori_man = st.text_input("Origen Manual", value=datos_t['Origen'] if n_ori_sel == "Otra (Nueva...)" else "")
                         nf_sal = st.date_input("Fecha Salida", value=d_sal)
                         nt_sal = st.time_input("Hora Salida", value=t_sal)
+                        zh_origen = st.text_input("Huso Horario Origen (Ej: CDMX, UTC-6)")
                     with c2:
                         des_idx = lista_puntos.index(datos_t['Destino']) if datos_t['Destino'] in lista_puntos else len(lista_puntos)-1
                         n_des_sel = st.selectbox("Destino", lista_puntos, index=des_idx)
                         n_des_man = st.text_input("Destino Manual", value=datos_t['Destino'] if n_des_sel == "Otra (Nueva...)" else "")
                         nf_lle = st.date_input("Fecha Llegada", value=d_lle)
                         nt_lle = st.time_input("Hora Llegada", value=t_lle)
+                        zh_destino = st.text_input("Huso Horario Destino (Ej: Tokio, UTC+9)")
                     
                     doc_trans_actual = df_trans.loc[df_trans['id_desplazamiento'] == id_t_sel, 'Documento'].values[0]
                     n_doc_t = st.text_input("📄 Enlace al Boleto", value=doc_trans_actual if pd.notna(doc_trans_actual) else "")
@@ -482,11 +506,56 @@ elif menu == "📋 Documentos y Checklist":
 
 # --- PESTAÑA 6: PRESUPUESTO ---
 elif menu == "💰 Presupuesto":
-    st.header("💰 Resumen de Gastos")
-    st.write("Aquí consolidaremos todos los costos en próximas actualizaciones. Por ahora, aquí tienes el resumen de las Actividades estimadas:")
+    st.header("📊 Dashboard de Presupuesto")
     
-    df_act_costos = cargar_datos("SELECT nombre, costo_estimado FROM Actividades WHERE costo_estimado IS NOT NULL AND costo_estimado != ''")
-    if not df_act_costos.empty:
-        st.dataframe(df_act_costos, use_container_width=True, hide_index=True)
+    # 1. Formulario para agregar gastos
+    with st.expander("➕ Agregar Nuevo Gasto"):
+        with st.form("form_nuevo_gasto", clear_on_submit=True):
+            c1, c2, c3, c4 = st.columns(4)
+            with c1: cat_gasto = st.selectbox("Categoría", ["Vuelos", "Alojamiento", "Transporte Local", "Comida", "Actividades", "Compras", "Seguro/Visa", "Otros"])
+            with c2: concepto_gasto = st.text_input("Concepto (Ej: Cena en Shibuya)")
+            with c3: monto_gasto = st.number_input("Monto", min_value=0.0, step=10.0)
+            with c4: divisa_gasto = st.text_input("Divisa (Ej: MXN, USD, EUR, JPY)", value="MXN")
+            
+            if st.form_submit_button("Registrar Gasto") and concepto_gasto and monto_gasto > 0:
+                ejecutar_query("INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)", (cat_gasto, concepto_gasto, monto_gasto, divisa_gasto.upper()))
+                st.success("Gasto registrado.")
+                st.rerun()
+
+    # 2. Cargar datos y mostrar Dashboard
+    df_presupuesto = cargar_datos("SELECT id_gasto, categoria AS Categoría, concepto AS Concepto, monto AS Monto, divisa AS Divisa FROM Presupuesto")
+    
+    if not df_presupuesto.empty:
+        divisas_unicas = df_presupuesto['Divisa'].unique()
+        
+        # Crear pestañas si hay más de una divisa
+        tabs = st.tabs([f"Moneda: {d}" for d in divisas_unicas])
+        
+        for idx, divisa in enumerate(divisas_unicas):
+            with tabs[idx]:
+                df_divisa = df_presupuesto[df_presupuesto['Divisa'] == divisa]
+                total_divisa = df_divisa['Monto'].sum()
+                
+                # Métricas principales
+                st.metric(label=f"Gasto Total en {divisa}", value=f"{total_divisa:,.2f} {divisa}")
+                
+                col_grafica, col_tabla = st.columns([1, 1])
+                
+                with col_grafica:
+                    st.subheader("Gasto por Categoría")
+                    gasto_por_cat = df_divisa.groupby('Categoría')['Monto'].sum().reset_index()
+                    st.bar_chart(data=gasto_por_cat, x='Categoría', y='Monto', color="#ff4b4b")
+                
+                with col_tabla:
+                    st.subheader("Desglose de Gastos")
+                    st.dataframe(df_divisa.drop(columns=['id_gasto']), use_container_width=True, hide_index=True)
+        
+        # 3. Eliminar Gastos
+        st.markdown("---")
+        opc_del_gasto = dict(zip(df_presupuesto['Categoría'] + " - " + df_presupuesto['Concepto'] + " (" + df_presupuesto['Monto'].astype(str) + " " + df_presupuesto['Divisa'] + ")", df_presupuesto['id_gasto']))
+        g_sel = st.selectbox("Selecciona un gasto para eliminar:", list(opc_del_gasto.keys()))
+        if st.button("🗑️ Eliminar Gasto", type="primary"):
+            ejecutar_query("DELETE FROM Presupuesto WHERE id_gasto=?", (opc_del_gasto[g_sel],))
+            st.rerun()
     else:
-        st.info("No has asignado costos a tus actividades aún.")
+        st.info("Aún no has registrado ningún gasto.")
