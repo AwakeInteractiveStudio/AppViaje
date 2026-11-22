@@ -2,6 +2,8 @@ import streamlit as st
 import pandas as pd
 import sqlite3
 from datetime import datetime, timedelta, date, time
+import pytz
+import io # Para crear el Excel en memoria
 
 st.set_page_config(page_title="Organizador de Viaje", page_icon="✈️", layout="wide")
 
@@ -81,11 +83,35 @@ def parse_datetime(dt_str):
     except:
         return date.today(), time(12, 0)
 
+# NUEVA FUNCIÓN: Generar el respaldo en Excel
+@st.cache_data
+def generar_excel():
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        # Extraemos todas las tablas importantes a diferentes pestañas del Excel
+        cargar_datos("SELECT * FROM Alojamientos").to_excel(writer, sheet_name='Hoteles', index=False)
+        cargar_datos("SELECT * FROM Desplazamientos").to_excel(writer, sheet_name='Transportes', index=False)
+        cargar_datos("SELECT * FROM Actividades").to_excel(writer, sheet_name='Actividades', index=False)
+        cargar_datos("SELECT * FROM Presupuesto").to_excel(writer, sheet_name='Presupuesto', index=False)
+        cargar_datos("SELECT * FROM Lugares").to_excel(writer, sheet_name='Lugares', index=False)
+        cargar_datos("SELECT * FROM Puntos_Transito").to_excel(writer, sheet_name='Puntos de Tránsito', index=False)
+    return output.getvalue()
+
 st.title("✈️ Mi Organizador de Viaje")
 st.markdown("---")
 
 # ¡NUEVO!: Se agregó "📍 Lugares" al menú
 menu = st.sidebar.radio("Ir a:", ["🗺️ Itinerario Maestro", "📍 Lugares", "🏨 Alojamientos", "🚉 Puntos de Tránsito", "🚆 Transportes", "📸 Actividades", "📋 Documentos y Checklist", "💰 Presupuesto"])
+
+# NUEVO: Botón de Respaldo Offline
+st.sidebar.markdown("---")
+st.sidebar.subheader("💾 Respaldo Offline")
+st.sidebar.download_button(
+    label="📥 Descargar todo a Excel",
+    data=generar_excel(),
+    file_name=f"Respaldo_Viaje_{date.today()}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
 
 # Cargar catálogos comunes
 try:
@@ -338,6 +364,8 @@ elif menu == "🚆 Transportes":
     with st.expander("➕ Agregar Nuevo Transporte"):
         with st.form("form_nuevo_transporte", clear_on_submit=True):
 # DENTRO DEL FORMULARIO DE NUEVO TRANSPORTE:
+# Cargar lista de zonas horarias
+            lista_zonas = pytz.all_timezones
             col1, col2, col3 = st.columns(3)
             with col1:
                 tipo_trans = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"])
@@ -349,14 +377,14 @@ elif menu == "🚆 Transportes":
                 origen_manual = st.text_input("Escribe el origen (si elegiste 'Otra')")
                 f_salida = st.date_input("Fecha Salida")
                 h_salida = st.time_input("Hora Salida", value=time(8, 0))
-                zh_origen = st.text_input("Huso Horario Origen (Ej: CDMX, UTC-6)")
+                zh_origen = st.selectbox("Huso Horario Origen", lista_zonas, index=lista_zonas.index("UTC"))
             with col3:
                 st.markdown("**Destino**")
                 destino_sel = st.selectbox("Hacia", lista_puntos)
                 destino_manual = st.text_input("Escribe el destino (si elegiste 'Otra')")
                 f_llegada = st.date_input("Fecha Llegada")
                 h_llegada = st.time_input("Hora Llegada", value=time(12, 0))
-                zh_destino = st.text_input("Huso Horario Destino (Ej: Tokio, UTC+9)")
+                zh_destino = st.selectbox("Huso Horario Destino", lista_zonas, index=lista_zonas.index("UTC"))
             
             if st.form_submit_button("Guardar Transporte"):
                 # (Mantienes tu lógica de origen_final y destino_final)
@@ -386,6 +414,8 @@ elif menu == "🚆 Transportes":
         with col_edit_t:
             with st.popover("✏️ Editar Transporte"):
                 with st.form("form_editar_trans"):
+                    # Cargar lista de zonas horarias
+                    lista_zonas = pytz.all_timezones
                     d_sal, t_sal = parse_datetime(datos_t['Salida'])
                     d_lle, t_lle = parse_datetime(datos_t['Llegada'])
                     n_tip_t = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"], index=["Vuelo", "Tren", "Tren Nocturno", "Autobús"].index(datos_t['Tipo']))
@@ -397,14 +427,14 @@ elif menu == "🚆 Transportes":
                         n_ori_man = st.text_input("Origen Manual", value=datos_t['Origen'] if n_ori_sel == "Otra (Nueva...)" else "")
                         nf_sal = st.date_input("Fecha Salida", value=d_sal)
                         nt_sal = st.time_input("Hora Salida", value=t_sal)
-                        zh_origen = st.text_input("Huso Horario Origen (Ej: CDMX, UTC-6)")
+                        zh_origen = st.selectbox("Huso Horario Origen", lista_zonas, index=lista_zonas.index("UTC"))
                     with c2:
                         des_idx = lista_puntos.index(datos_t['Destino']) if datos_t['Destino'] in lista_puntos else len(lista_puntos)-1
                         n_des_sel = st.selectbox("Destino", lista_puntos, index=des_idx)
                         n_des_man = st.text_input("Destino Manual", value=datos_t['Destino'] if n_des_sel == "Otra (Nueva...)" else "")
                         nf_lle = st.date_input("Fecha Llegada", value=d_lle)
                         nt_lle = st.time_input("Hora Llegada", value=t_lle)
-                        zh_destino = st.text_input("Huso Horario Destino (Ej: Tokio, UTC+9)")
+                        zh_destino = st.selectbox("Huso Horario Destino", lista_zonas, index=lista_zonas.index("UTC"))
                     
                     doc_trans_actual = df_trans.loc[df_trans['id_desplazamiento'] == id_t_sel, 'Documento'].values[0]
                     n_doc_t = st.text_input("📄 Enlace al Boleto", value=doc_trans_actual if pd.notna(doc_trans_actual) else "")
