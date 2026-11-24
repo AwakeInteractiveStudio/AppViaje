@@ -1,78 +1,137 @@
 import streamlit as st
 import pandas as pd
-import sqlite3
+#import sqlite3
 from datetime import datetime, timedelta, date, time
 import pytz
 import io # Para crear el Excel en memoria
+import psycopg2
 
 st.set_page_config(page_title="Organizador de Viaje", page_icon="✈️", layout="wide")
 
-# --- FUNCIONES DE BASE DE DATOS Y CONFIGURACIÓN ---
-def ejecutar_query(query, parametros=()):
-    conn = sqlite3.connect("viaje.db")
-    cursor = conn.cursor()
-    cursor.execute(query, parametros)
-    conn.commit()
-    conn.close()
+def obtener_conexion():
+        return psycopg2.connect(st.secrets["DATABASE_URL"])
 
-def cargar_datos(query, parametros=()):
-    conn = sqlite3.connect("viaje.db")
-    df = pd.read_sql_query(query, conn, params=parametros)
-    conn.close()
+@st.cache_data(ttl=300)
+
+def cargar_datos(query, parametros=None):
+    # Traduce '?' de SQLite a '%s' de PostgreSQL automáticamente
+    query_pg = query.replace("?", "%s")
+    conn = obtener_conexion()
+    try:
+        df = pd.read_sql_query(query_pg, conn, params=parametros)
+    finally:
+        conn.close()
     return df
 
-# --- ACTUALIZACIONES AUTOMÁTICAS DE LA BASE DE DATOS ---
-ejecutar_query("CREATE TABLE IF NOT EXISTS Checklist (id_item INTEGER PRIMARY KEY AUTOINCREMENT, categoria TEXT, item TEXT, completado INTEGER DEFAULT 0)")
-ejecutar_query("CREATE TABLE IF NOT EXISTS Lugares (id_lugar INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT, pais TEXT)")
+ # --- FUNCIONES DE BASE DE DATOS Y CONFIGURACIÓN ---
+def ejecutar_query(query, parametros=None):
+    # Traduce sintaxis de SQLite a PostgreSQL automáticamente
+    query_pg = query.replace("?", "%s").replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    conn = obtener_conexion()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query_pg, parametros)
+        conn.commit()
+    finally:
+        conn.close()
+    st.cache_data.clear()
 
-# >>> AGREGA ESTAS DOS LÍNEAS PARA REPARAR LA TABLA LUGARES <<<
-try: ejecutar_query("ALTER TABLE Lugares ADD COLUMN pais TEXT")
-except: pass
+@st.cache_resource
+def inicializar_db():
 
-# Actualización para zonas horarias en transportes
-for col in ["zona_horaria_origen", "zona_horaria_destino"]:
-    try: ejecutar_query(f"ALTER TABLE Desplazamientos ADD COLUMN {col} TEXT")
-    except: pass
+   
 
-# Crear tabla Presupuesto si no existe (con estructura para el dashboard)
-ejecutar_query("""
-    CREATE TABLE IF NOT EXISTS Presupuesto (
-        id_gasto INTEGER PRIMARY KEY AUTOINCREMENT,
-        categoria TEXT,
-        concepto TEXT,
-        monto REAL,
-        divisa TEXT
-    )
-""")
+    
 
-try: ejecutar_query("ALTER TABLE Actividades ADD COLUMN fecha TEXT")
-except: pass 
+    # --- INICIALIZACIÓN DE TABLAS EN SUPABASE (POSTGRESQL) ---
 
-ejecutar_query("""
-    CREATE TABLE IF NOT EXISTS Puntos_Transito (
-        id_punto INTEGER PRIMARY KEY AUTOINCREMENT,
-        nombre TEXT,
-        tipo TEXT,
-        ciudad TEXT,
-        notas TEXT
-    )
-""")
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Lugares (
+            id_lugar INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT,
+            pais TEXT
+        )
+    """)
 
-# Actualización automática de columnas para nuevas funciones
-for col in ["tipo", "ciudad", "notas", "url_ubicacion"]:
-    try: ejecutar_query(f"ALTER TABLE Puntos_Transito ADD COLUMN {col} TEXT")
-    except: pass
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Alojamientos (
+            id_alojamiento INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_lugar INTEGER,
+            nombre TEXT,
+            fecha_checkin TEXT,
+            fecha_checkout TEXT,
+            reservacion_ref TEXT,
+            url_documento TEXT,
+            notas TEXT
+        )
+    """)
 
-for col in ["url_ubicacion", "url_documento"]:
-    try: ejecutar_query(f"ALTER TABLE Alojamientos ADD COLUMN {col} TEXT")
-    except: pass
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Puntos_Transito (
+            id_punto INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT,
+            tipo TEXT,
+            ciudad TEXT,
+            notas TEXT
+        )
+    """)
 
-try: ejecutar_query("ALTER TABLE Desplazamientos ADD COLUMN url_documento TEXT")
-except: pass
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Desplazamientos (
+            id_desplazamiento INTEGER PRIMARY KEY AUTOINCREMENT,
+            tipo_transporte TEXT,
+            origen TEXT,
+            destino TEXT,
+            fecha_hora_salida TEXT,
+            fecha_hora_llegada TEXT,
+            reservacion_ref TEXT,
+            url_documento TEXT,
+            zona_horaria_origen TEXT,
+            zona_horaria_destino TEXT
+        )
+    """)
 
-# Migración automática
-ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) SELECT DISTINCT origen, 'Generado Automáticamente', '', '' FROM Desplazamientos WHERE origen NOT IN (SELECT nombre FROM Puntos_Transito) AND origen IS NOT NULL AND origen != ''")
-ejecutar_query("INSERT INTO Puntos_Transito (nombre, tipo, ciudad, notas) SELECT DISTINCT destino, 'Generado Automáticamente', '', '' FROM Desplazamientos WHERE destino NOT IN (SELECT nombre FROM Puntos_Transito) AND destino IS NOT NULL AND destino != ''")
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Actividades (
+            id_actividad INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_lugar INTEGER,
+            nombre TEXT,
+            tipo TEXT,
+            notas TEXT,
+            fecha TEXT
+        )
+    """)
+
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Checklist (
+            id_item INTEGER PRIMARY KEY AUTOINCREMENT,
+            categoria TEXT,
+            item TEXT,
+            completado INTEGER DEFAULT 0
+        )
+    """)
+
+    ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Presupuesto (
+            id_gasto INTEGER PRIMARY KEY AUTOINCREMENT,
+            categoria TEXT,
+            concepto TEXT,
+            monto REAL,
+            divisa TEXT
+        )
+    """)
+
+    # Reparar columnas faltantes en Alojamientos
+    for col in ["fecha_hora_checkin", "fecha_hora_checkout", "url_ubicacion"]:
+        ejecutar_query(f"ALTER TABLE Alojamientos ADD COLUMN IF NOT EXISTS {col} TEXT")
+    ejecutar_query("ALTER TABLE Puntos_Transito ADD COLUMN IF NOT EXISTS url_ubicacion TEXT")
+    ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS estado_reserva TEXT")
+    ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS costo_estimado REAL")
+    ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS requiere_reserva BOOLEAN")
+
+
+
+inicializar_db()
 
 def parse_datetime(dt_str):
     if pd.isna(dt_str) or not dt_str or str(dt_str).strip() == "":
@@ -127,7 +186,7 @@ except:
 if menu == "🗺️ Itinerario Maestro":
     st.header("🗺️ Itinerario Maestro")
     
-    df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, url_documento, zona_horaria_origen, zona_horaria_destino FROM Desplazamientos")
+    df_trans = cargar_datos("SELECT tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, url_documento, zona_horaria_origen, zona_horaria_destino FROM Desplazamientos ORDER BY fecha_hora_salida")
     df_hoteles = cargar_datos("SELECT nombre, fecha_hora_checkin, fecha_hora_checkout, url_ubicacion, url_documento FROM Alojamientos")
     df_act = cargar_datos("SELECT nombre, tipo, fecha FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''")
     
@@ -197,7 +256,7 @@ elif menu == "📍 Lugares":
             st.success("Lugar agregado.")
             st.rerun()
 
-    df_l = cargar_datos("SELECT id_lugar, nombre AS Ciudad, pais AS País FROM Lugares ORDER BY nombre")
+    df_l = cargar_datos('SELECT id_lugar, nombre AS "Ciudad", pais AS "País" FROM Lugares ORDER BY nombre')
     if not df_l.empty:
         st.dataframe(df_l.drop(columns=['id_lugar']), use_container_width=True, hide_index=True)
         st.markdown("---")
@@ -231,6 +290,9 @@ elif menu == "🏨 Alojamientos":
                 nombre_hotel = st.text_input("Nombre del Hotel")
                 lugar_sel = st.selectbox("Ciudad", list(opciones_lugares.keys()))
                 reserva_ref = st.text_input("Reserva (Opcional)")
+                    # Agrega estos dos campos dentro de tus columnas del formulario de Alojamientos:
+                costo_hotel = st.number_input("Costo Total", min_value=0.0, step=50.0)
+                divisa_hotel = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
             with col2:
                 st.markdown("**Check-In**")
                 f_in = st.date_input("Fecha Entrada")
@@ -247,9 +309,16 @@ elif menu == "🏨 Alojamientos":
                 checkout_str = f"{f_out} {h_out.strftime('%H:%M')}"
                 ejecutar_query("INSERT INTO Alojamientos (id_lugar, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref, url_ubicacion, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_sel], nombre_hotel, checkin_str, checkout_str, reserva_ref, url_hotel, url_doc))
                 st.success("Hotel guardado.")
+                if costo_hotel > 0:
+                    concepto_p = f"Alojamiento: {nombre_hotel}"
+                    ejecutar_query(
+                        "INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)",
+                        ("Alojamiento", concepto_p, costo_hotel, divisa_hotel.upper())
+                    )
+                st.success("Alojamiento guardado y presupuesto actualizado.")                
                 st.rerun()
 
-    df_hoteles = cargar_datos("SELECT a.id_alojamiento, a.nombre AS Hotel, l.nombre AS Ciudad, a.fecha_hora_checkin AS 'Check-In', a.fecha_hora_checkout AS 'Check-Out', a.url_ubicacion AS 'Mapa', a.url_documento AS 'Documento' FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
+    df_hoteles = cargar_datos('SELECT a.id_alojamiento, a.nombre AS "Hotel", l.nombre AS "Ciudad", a.fecha_hora_checkin AS "Check-In", a.fecha_hora_checkout AS "Check-Out", a.url_ubicacion AS "Mapa", a.url_documento AS "Documento" FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar')
     if not df_hoteles.empty:
         st.dataframe(
             df_hoteles.drop(columns=['id_alojamiento']), 
@@ -315,7 +384,7 @@ elif menu == "🚉 Puntos de Tránsito":
                 st.success("Punto guardado.")
                 st.rerun()
 
-    df_p = cargar_datos("SELECT id_punto, nombre AS Nombre, tipo AS Tipo, ciudad AS Ciudad, notas AS Notas, url_ubicacion AS 'Enlace Mapa' FROM Puntos_Transito ORDER BY nombre")
+    df_p = cargar_datos('SELECT id_punto, nombre AS "Nombre", tipo AS "Tipo", ciudad AS "Ciudad", notas AS "Notas", url_ubicacion AS "Enlace Mapa" FROM Puntos_Transito ORDER BY nombre')
     if not df_p.empty:
         st.dataframe(
             df_p.drop(columns=['id_punto']), 
@@ -371,6 +440,9 @@ elif menu == "🚆 Transportes":
                 tipo_trans = st.selectbox("Tipo", ["Vuelo", "Tren", "Tren Nocturno", "Autobús"])
                 res_trans = st.text_input("Reserva (Opcional)")
                 url_doc_trans = st.text_input("📄 Enlace al Boleto (Drive, PDF)")
+                    # Agrega estos dos campos dentro de tus columnas del formulario de Transportes:
+                costo_trans = st.number_input("Costo", min_value=0.0, step=50.0)
+                divisa_trans = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
             with col2:
                 st.markdown("**Origen**")
                 origen_sel = st.selectbox("Desde", lista_puntos)
@@ -395,9 +467,19 @@ elif menu == "🚆 Transportes":
                     salida_str = f"{f_salida} {h_salida.strftime('%H:%M')}"
                     llegada_str = f"{f_llegada} {h_llegada.strftime('%H:%M')}"
                     ejecutar_query("INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref, url_documento, zona_horaria_origen, zona_horaria_destino) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans, url_doc_trans, zh_origen, zh_destino))
+    # Auto-registrar en Presupuesto si hay costo
+                    if costo_trans > 0:
+                        cat_p = "Vuelos" if tipo_trans == "Vuelo" else "Transporte Local"
+                        concepto_p = f"{tipo_trans}: {origen_final} ➔ {destino_final}"
+                        ejecutar_query(
+                            "INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)",
+                            (cat_p, concepto_p, costo_trans, divisa_trans.upper())
+                        )
+                    st.success("Transporte guardado y presupuesto actualizado.")                    
+                    
                     st.rerun()
 
-    df_trans = cargar_datos("SELECT id_desplazamiento, tipo_transporte AS Tipo, origen AS Origen, destino AS Destino, fecha_hora_salida AS Salida, fecha_hora_llegada AS Llegada, url_documento AS Documento FROM Desplazamientos ORDER BY fecha_hora_salida")
+    df_trans = cargar_datos('SELECT id_desplazamiento, tipo_transporte AS "Tipo", origen AS "Origen", destino AS "Destino", fecha_hora_salida AS "Salida", fecha_hora_llegada AS "Llegada", url_documento AS "Documento" FROM Desplazamientos ORDER BY fecha_hora_salida')
     if not df_trans.empty:
         st.dataframe(
             df_trans.drop(columns=['id_desplazamiento']), 
@@ -445,7 +527,7 @@ elif menu == "🚆 Transportes":
                         
                         n_sal_str = f"{nf_sal} {nt_sal.strftime('%H:%M')}"
                         n_lle_str = f"{nf_lle} {nt_lle.strftime('%H:%M')}"
-                        ejecutar_query("UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, url_documento=? WHERE id_desplazamiento=?", (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_doc_t, id_t_sel))
+                        ejecutar_query("UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, url_documento=?, zona_horaria_origen=?, zona_horaria_destino=? WHERE id_desplazamiento=?", (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_doc_t, zh_origen, zh_destino, id_t_sel))
                         st.rerun()
         with col_del_t:
             if st.button("🗑️ Eliminar Transporte", type="primary"):
@@ -458,7 +540,7 @@ elif menu == "📸 Actividades":
     
     with st.expander("➕ Agregar Nueva Actividad"):
         with st.form("form_nueva_actividad", clear_on_submit=True):
-            col1, col2 = st.columns(2)
+            col1, col2, col3 = st.columns(3)
             with col1:
                 nombre_act = st.text_input("Nombre de la actividad")
                 lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()))
@@ -466,14 +548,30 @@ elif menu == "📸 Actividades":
             with col2:
                 tipo_act = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"])
                 req_reserva = st.checkbox("¿Requiere reserva?")
-                costo = st.text_input("Costo estimado (Ej: ¥100, $50)")
+                #costo = st.text_input("Costo estimado (Ej: ¥100, $50)")
+            with col3:
+                # ¡NUEVOS CAMPOS DE COSTO!
+                costo_act = st.number_input("Costo", min_value=0.0, step=10.0)
+                divisa_act = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
+            
+            notas_act = st.text_area("Notas o Enlaces (Ej: Link de Klook, llevar bloqueador)")
             
             if st.form_submit_button("Guardar Actividad") and nombre_act:
                 estado = "Pendiente" if req_reserva else "N/A"
-                ejecutar_query("INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha) VALUES (?, ?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_seleccionado], nombre_act, tipo_act, req_reserva, estado, costo, str(f_act)))
+                ejecutar_query(
+                    "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (opciones_lugares[lugar_seleccionado], nombre_act, tipo_act, req_reserva, estado, costo_act, str(f_act))
+                )
+                
+                # 2. Si se ingresó un costo, auto-registrar en el Presupuesto
+                if costo_act > 0:
+                    concepto_presupuesto = f"Actividad: {nombre_act}"
+                    ejecutar_query("INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)", 
+                                   ("Actividades", concepto_presupuesto, costo_act, divisa_act.upper()))
+                st.success("Actividad guardada y presupuesto actualizado.")
                 st.rerun()
 
-    df_act = cargar_datos("SELECT a.id_actividad, a.nombre AS Actividad, l.nombre AS Ciudad, a.fecha AS Fecha, a.tipo AS Tipo, a.estado_reserva AS Reserva, a.costo_estimado AS 'Costo Est.' FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar")
+    df_act = cargar_datos('SELECT a.id_actividad, a.nombre AS "Actividad", l.nombre AS "Ciudad", a.fecha AS "Fecha", a.tipo AS "Tipo", a.estado_reserva AS "Reserva", a.costo_estimado AS "Costo Est." FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar')
     if not df_act.empty:
         st.dataframe(df_act.drop(columns=['id_actividad']), use_container_width=True, hide_index=True)
         st.markdown("---")
@@ -492,7 +590,12 @@ elif menu == "📸 Actividades":
                     n_f = st.date_input("Fecha", value=val_f)
                     n_tip = st.selectbox("Tipo", ["Atracción", "Compras", "Comida", "Naturaleza"], index=["Atracción", "Compras", "Comida", "Naturaleza"].index(d_act['Tipo']))
                     n_est = st.selectbox("Estado Reserva", ["N/A", "Pendiente", "Confirmada"], index=["N/A", "Pendiente", "Confirmada"].index(d_act['Reserva']))
-                    n_cos = st.text_input("Costo Estimado", value=d_act['Costo Est.'] if pd.notna(d_act['Costo Est.']) else "")
+                    n_cos = st.number_input(
+                        "Costo Estimado",
+                        min_value=0.0,
+                        value=float(d_act['Costo Est.']) if pd.notna(d_act['Costo Est.']) else 0.0,
+                        step=10.0
+                    )
                     
                     if st.form_submit_button("Actualizar"):
                         ejecutar_query("UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=? WHERE id_actividad=?", (n_nom, str(n_f), n_tip, n_est, n_cos, id_sel))
@@ -553,7 +656,7 @@ elif menu == "💰 Presupuesto":
                 st.rerun()
 
     # 2. Cargar datos y mostrar Dashboard
-    df_presupuesto = cargar_datos("SELECT id_gasto, categoria AS Categoría, concepto AS Concepto, monto AS Monto, divisa AS Divisa FROM Presupuesto")
+    df_presupuesto = cargar_datos('SELECT id_gasto, categoria AS "Categoría", concepto AS "Concepto", monto AS "Monto", divisa AS "Divisa" FROM Presupuesto')
     
     if not df_presupuesto.empty:
         divisas_unicas = df_presupuesto['Divisa'].unique()
