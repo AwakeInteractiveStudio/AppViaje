@@ -128,6 +128,8 @@ def inicializar_db():
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS estado_reserva TEXT")
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS costo_estimado REAL")
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS requiere_reserva BOOLEAN")
+    ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_tipo TEXT")
+    ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_id INTEGER")
 
 
 
@@ -141,6 +143,29 @@ def parse_datetime(dt_str):
         return dt.date(), dt.time()
     except:
         return date.today(), time(12, 0)
+
+def sincronizar_gasto(origen_tipo, origen_id, categoria, concepto, monto, divisa):
+    if monto and monto > 0:
+        existe = cargar_datos(
+            "SELECT id_gasto FROM Presupuesto WHERE origen_tipo = ? AND origen_id = ?",
+            (origen_tipo, origen_id)
+        )
+        if not existe.empty:
+            ejecutar_query(
+                "UPDATE Presupuesto SET categoria=?, concepto=?, monto=?, divisa=? WHERE origen_tipo=? AND origen_id=?",
+                (categoria, concepto, monto, divisa.upper(), origen_tipo, origen_id)
+            )
+        else:
+            ejecutar_query(
+                "INSERT INTO Presupuesto (categoria, concepto, monto, divisa, origen_tipo, origen_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (categoria, concepto, monto, divisa.upper(), origen_tipo, origen_id)
+            )
+    else:
+        # Si el monto se edita a 0, elimina el gasto asociado
+        ejecutar_query(
+            "DELETE FROM Presupuesto WHERE origen_tipo = ? AND origen_id = ?",
+            (origen_tipo, origen_id)
+        )
 
 # NUEVA FUNCIÓN: Generar el respaldo en Excel
 @st.cache_data
@@ -307,17 +332,14 @@ elif menu == "🏨 Alojamientos":
             if st.form_submit_button("Guardar Hotel") and nombre_hotel:
                 checkin_str = f"{f_in} {h_in.strftime('%H:%M')}"
                 checkout_str = f"{f_out} {h_out.strftime('%H:%M')}"
-                ejecutar_query("INSERT INTO Alojamientos (id_lugar, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref, url_ubicacion, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?)", (opciones_lugares[lugar_sel], nombre_hotel, checkin_str, checkout_str, reserva_ref, url_hotel, url_doc))
-                st.success("Hotel guardado.")
-                if costo_hotel > 0:
-                    concepto_p = f"Alojamiento: {nombre_hotel}"
-                    ejecutar_query(
-                        "INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)",
-                        ("Alojamiento", concepto_p, costo_hotel, divisa_hotel.upper())
-                    )
-                st.success("Alojamiento guardado y presupuesto actualizado.")                
+                ejecutar_query(
+                    "INSERT INTO Alojamientos (id_lugar, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref, url_ubicacion, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (opciones_lugares[lugar_sel], nombre_hotel, checkin_str, checkout_str, reserva_ref, url_hotel, url_doc)
+                )
+                nuevo_id = cargar_datos("SELECT MAX(id_alojamiento) AS id FROM Alojamientos").iloc[0]['id']
+                sincronizar_gasto("Alojamiento", int(nuevo_id), "Alojamiento", f"Alojamiento: {nombre_hotel}", costo_hotel, divisa_hotel)
+                st.success("Alojamiento guardado y presupuesto sincronizado.")
                 st.rerun()
-
     df_hoteles = cargar_datos('SELECT a.id_alojamiento, a.nombre AS "Hotel", l.nombre AS "Ciudad", a.fecha_hora_checkin AS "Check-In", a.fecha_hora_checkout AS "Check-Out", a.url_ubicacion AS "Mapa", a.url_documento AS "Documento" FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar')
     if not df_hoteles.empty:
         st.dataframe(
@@ -335,7 +357,12 @@ elif menu == "🏨 Alojamientos":
         col_edit_h, col_del_h = st.columns([3, 1])
         with col_edit_h:
             with st.popover("✏️ Editar Hotel"):
-                with st.form("form_editar_hotel"):
+                with st.form("form_editar_hotel"):  
+                    # Consultar si ya tiene un gasto vinculado
+                    gasto_h = cargar_datos("SELECT monto, divisa FROM Presupuesto WHERE origen_tipo='Alojamiento' AND origen_id=?", (id_h_sel,))
+                    val_costo_h = float(gasto_h.iloc[0]['monto']) if not gasto_h.empty else 0.0
+                    val_div_h = gasto_h.iloc[0]['divisa'] if not gasto_h.empty else "MXN"
+
                     d_in, t_in = parse_datetime(datos_h['Check-In'])
                     d_out, t_out = parse_datetime(datos_h['Check-Out'])
                     n_nom_h = st.text_input("Nombre", value=datos_h['Hotel'])
@@ -345,20 +372,27 @@ elif menu == "🏨 Alojamientos":
                         nt_in = st.time_input("Nueva Hora In", value=t_in)
                         url_actual = df_hoteles.loc[df_hoteles['id_alojamiento'] == id_h_sel, 'Mapa'].values[0]
                         n_url_h = st.text_input("🔗 Enlace de ubicación (Maps)", value=url_actual if pd.notna(url_actual) else "")
+                        n_costo_h = st.number_input("Costo Total", min_value=0.0, value=val_costo_h, step=50.0)
                     with col_f2:
                         nf_out = st.date_input("Nueva Fecha Out", value=d_out)
                         nt_out = st.time_input("Nueva Hora Out", value=t_out)
                         doc_actual = df_hoteles.loc[df_hoteles['id_alojamiento'] == id_h_sel, 'Documento'].values[0]
                         n_doc_h = st.text_input("📄 Enlace a Reserva", value=doc_actual if pd.notna(doc_actual) else "")
+                        n_div_h = st.text_input("Divisa", value=val_div_h)
                     
                     if st.form_submit_button("Actualizar"):
                         new_checkin = f"{nf_in} {nt_in.strftime('%H:%M')}"
                         new_checkout = f"{nf_out} {nt_out.strftime('%H:%M')}"
-                        ejecutar_query("UPDATE Alojamientos SET nombre=?, fecha_hora_checkin=?, fecha_hora_checkout=?, url_ubicacion=?, url_documento=? WHERE id_alojamiento=?", (n_nom_h, new_checkin, new_checkout, n_url_h, n_doc_h, id_h_sel))
+                        ejecutar_query(
+                            "UPDATE Alojamientos SET nombre=?, fecha_hora_checkin=?, fecha_hora_checkout=?, url_ubicacion=?, url_documento=? WHERE id_alojamiento=?",
+                            (n_nom_h, new_checkin, new_checkout, n_url_h, n_doc_h, id_h_sel)
+                        )
+                        sincronizar_gasto("Alojamiento", int(id_h_sel), "Alojamiento", f"Alojamiento: {n_nom_h}", n_costo_h, n_div_h)
                         st.rerun()
         with col_del_h:
             if st.button("🗑️ Eliminar Hotel", type="primary"):
                 ejecutar_query("DELETE FROM Alojamientos WHERE id_alojamiento=?", (id_h_sel,))
+                ejecutar_query("DELETE FROM Presupuesto WHERE origen_tipo='Alojamiento' AND origen_id=?", (id_h_sel,))
                 st.rerun()
 
 # --- PESTAÑA 2: PUNTOS DE TRÁNSITO ---
@@ -463,20 +497,16 @@ elif menu == "🚆 Transportes":
                 origen_final = origen_manual if origen_sel == "Otra (Nueva...)" else origen_sel
                 destino_final = destino_manual if destino_sel == "Otra (Nueva...)" else destino_sel
                 if origen_final and destino_final:
-                    # (Mantienes tus INSERTS de Puntos de Transito)
                     salida_str = f"{f_salida} {h_salida.strftime('%H:%M')}"
                     llegada_str = f"{f_llegada} {h_llegada.strftime('%H:%M')}"
-                    ejecutar_query("INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref, url_documento, zona_horaria_origen, zona_horaria_destino) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans, url_doc_trans, zh_origen, zh_destino))
-    # Auto-registrar en Presupuesto si hay costo
-                    if costo_trans > 0:
-                        cat_p = "Vuelos" if tipo_trans == "Vuelo" else "Transporte Local"
-                        concepto_p = f"{tipo_trans}: {origen_final} ➔ {destino_final}"
-                        ejecutar_query(
-                            "INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)",
-                            (cat_p, concepto_p, costo_trans, divisa_trans.upper())
-                        )
-                    st.success("Transporte guardado y presupuesto actualizado.")                    
-                    
+                    ejecutar_query(
+                        "INSERT INTO Desplazamientos (tipo_transporte, origen, destino, fecha_hora_salida, fecha_hora_llegada, reservacion_ref, url_documento, zona_horaria_origen, zona_horaria_destino) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (tipo_trans, origen_final, destino_final, salida_str, llegada_str, res_trans, url_doc_trans, zh_origen, zh_destino)
+                    )
+                    nuevo_id_t = cargar_datos("SELECT MAX(id_desplazamiento) AS id FROM Desplazamientos").iloc[0]['id']
+                    cat_p = "Vuelos" if tipo_trans == "Vuelo" else "Transporte Local"
+                    sincronizar_gasto("Transporte", int(nuevo_id_t), cat_p, f"{tipo_trans}: {origen_final} ➔ {destino_final}", costo_trans, divisa_trans)
+                    st.success("Transporte guardado y presupuesto sincronizado.")
                     st.rerun()
 
     df_trans = cargar_datos('SELECT id_desplazamiento, tipo_transporte AS "Tipo", origen AS "Origen", destino AS "Destino", fecha_hora_salida AS "Salida", fecha_hora_llegada AS "Llegada", url_documento AS "Documento" FROM Desplazamientos ORDER BY fecha_hora_salida')
@@ -496,6 +526,9 @@ elif menu == "🚆 Transportes":
         with col_edit_t:
             with st.popover("✏️ Editar Transporte"):
                 with st.form("form_editar_trans"):
+                    gasto_t = cargar_datos("SELECT monto, divisa FROM Presupuesto WHERE origen_tipo='Transporte' AND origen_id=?", (id_t_sel,))
+                    val_costo_t = float(gasto_t.iloc[0]['monto']) if not gasto_t.empty else 0.0
+                    val_div_t = gasto_t.iloc[0]['divisa'] if not gasto_t.empty else "MXN"
                     # Cargar lista de zonas horarias
                     lista_zonas = pytz.all_timezones
                     d_sal, t_sal = parse_datetime(datos_t['Salida'])
@@ -510,6 +543,7 @@ elif menu == "🚆 Transportes":
                         nf_sal = st.date_input("Fecha Salida", value=d_sal)
                         nt_sal = st.time_input("Hora Salida", value=t_sal)
                         zh_origen = st.selectbox("Huso Horario Origen", lista_zonas, index=lista_zonas.index("UTC"))
+                        n_costo_t = st.number_input("Costo", min_value=0.0, value=val_costo_t, step=50.0)
                     with c2:
                         des_idx = lista_puntos.index(datos_t['Destino']) if datos_t['Destino'] in lista_puntos else len(lista_puntos)-1
                         n_des_sel = st.selectbox("Destino", lista_puntos, index=des_idx)
@@ -517,6 +551,7 @@ elif menu == "🚆 Transportes":
                         nf_lle = st.date_input("Fecha Llegada", value=d_lle)
                         nt_lle = st.time_input("Hora Llegada", value=t_lle)
                         zh_destino = st.selectbox("Huso Horario Destino", lista_zonas, index=lista_zonas.index("UTC"))
+                        n_div_t = st.text_input("Divisa", value=val_div_t)
                     
                     doc_trans_actual = df_trans.loc[df_trans['id_desplazamiento'] == id_t_sel, 'Documento'].values[0]
                     n_doc_t = st.text_input("📄 Enlace al Boleto", value=doc_trans_actual if pd.notna(doc_trans_actual) else "")
@@ -527,13 +562,18 @@ elif menu == "🚆 Transportes":
                         
                         n_sal_str = f"{nf_sal} {nt_sal.strftime('%H:%M')}"
                         n_lle_str = f"{nf_lle} {nt_lle.strftime('%H:%M')}"
-                        ejecutar_query("UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, url_documento=?, zona_horaria_origen=?, zona_horaria_destino=? WHERE id_desplazamiento=?", (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_doc_t, zh_origen, zh_destino, id_t_sel))
+                        ejecutar_query(
+                            "UPDATE Desplazamientos SET tipo_transporte=?, origen=?, destino=?, fecha_hora_salida=?, fecha_hora_llegada=?, url_documento=?, zona_horaria_origen=?, zona_horaria_destino=? WHERE id_desplazamiento=?",
+                            (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_doc_t, zh_origen, zh_destino, id_t_sel)
+                        )
+                        cat_p = "Vuelos" if n_tip_t == "Vuelo" else "Transporte Local"
+                        sincronizar_gasto("Transporte", int(id_t_sel), cat_p, f"{n_tip_t}: {final_ori} ➔ {final_des}", n_costo_t, n_div_t)
                         st.rerun()
         with col_del_t:
             if st.button("🗑️ Eliminar Transporte", type="primary"):
                 ejecutar_query("DELETE FROM Desplazamientos WHERE id_desplazamiento=?", (id_t_sel,))
+                ejecutar_query("DELETE FROM Presupuesto WHERE origen_tipo='Transporte' AND origen_id=?", (id_t_sel,))
                 st.rerun()
-                
 # --- PESTAÑA 4: ACTIVIDADES ---
 elif menu == "📸 Actividades":
     st.header("Gestor de Actividades")
@@ -562,13 +602,9 @@ elif menu == "📸 Actividades":
                     "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (opciones_lugares[lugar_seleccionado], nombre_act, tipo_act, req_reserva, estado, costo_act, str(f_act))
                 )
-                
-                # 2. Si se ingresó un costo, auto-registrar en el Presupuesto
-                if costo_act > 0:
-                    concepto_presupuesto = f"Actividad: {nombre_act}"
-                    ejecutar_query("INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)", 
-                                   ("Actividades", concepto_presupuesto, costo_act, divisa_act.upper()))
-                st.success("Actividad guardada y presupuesto actualizado.")
+                nuevo_id_a = cargar_datos("SELECT MAX(id_actividad) AS id FROM Actividades").iloc[0]['id']
+                sincronizar_gasto("Actividad", int(nuevo_id_a), "Actividades", f"Actividad: {nombre_act}", costo_act, divisa_act)
+                st.success("Actividad guardada y presupuesto sincronizado.")
                 st.rerun()
 
     df_act = cargar_datos('SELECT a.id_actividad, a.nombre AS "Actividad", l.nombre AS "Ciudad", a.fecha AS "Fecha", a.tipo AS "Tipo", a.estado_reserva AS "Reserva", a.costo_estimado AS "Costo Est." FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar')
@@ -583,6 +619,9 @@ elif menu == "📸 Actividades":
         with col_edit:
             with st.popover("✏️ Editar Actividad"):
                 with st.form("form_editar_actividad"):
+                    gasto_a = cargar_datos("SELECT divisa FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?", (id_sel,))
+                    val_div_a = gasto_a.iloc[0]['divisa'] if not gasto_a.empty else "MXN"
+                    n_div_a = st.text_input("Divisa", value=val_div_a)
                     d_act = df_act[df_act['id_actividad'] == id_sel].iloc[0]
                     n_nom = st.text_input("Nombre", value=d_act['Actividad'])
                     try: val_f = datetime.strptime(d_act['Fecha'], "%Y-%m-%d").date() if pd.notna(d_act['Fecha']) and d_act['Fecha'] else date.today()
@@ -598,11 +637,17 @@ elif menu == "📸 Actividades":
                     )
                     
                     if st.form_submit_button("Actualizar"):
-                        ejecutar_query("UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=? WHERE id_actividad=?", (n_nom, str(n_f), n_tip, n_est, n_cos, id_sel))
+                        ejecutar_query(
+                            "UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=? WHERE id_actividad=?",
+                            (n_nom, str(n_f), n_tip, n_est, n_cos, id_sel)
+                        )
+                        sincronizar_gasto("Actividad", int(id_sel), "Actividades", f"Actividad: {n_nom}", n_cos, n_div_a)
                         st.rerun()
+                        
         with col_del:
             if st.button("🗑️ Eliminar Actividad", type="primary"):
                 ejecutar_query("DELETE FROM Actividades WHERE id_actividad = ?", (id_sel,))
+                ejecutar_query("DELETE FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?", (id_sel,))
                 st.rerun()
 
 # --- PESTAÑA 5: CHECKLIST Y DOCUMENTOS ---
