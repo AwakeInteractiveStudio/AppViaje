@@ -151,7 +151,7 @@ def inicializar_db():
 
     ejecutar_query("""
         CREATE TABLE IF NOT EXISTS Documentos (
-            id_documento INTEGER PRIMARY KEY AUTOINCREMENT,
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
             nombre TEXT,
             categoria TEXT,
             url_documento TEXT,
@@ -195,6 +195,14 @@ def inicializar_db():
     ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_tipo TEXT")
     ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_id INTEGER")
     ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS pagado BOOLEAN DEFAULT FALSE")
+    for sql in [
+            "ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS hora_apertura VARCHAR(5)",
+            "ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS hora_cierre VARCHAR(5)",
+            "ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS dias_cerrado TEXT",
+            "ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS hora_inicio VARCHAR(5)",
+            "ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS hora_fin VARCHAR(5)",
+        ]:
+            ejecutar_query(sql)
 
 
 inicializar_db()
@@ -219,6 +227,180 @@ def parse_optional_date(d_str):
     except Exception:
         return None
 
+DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+MESES_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
+
+
+def formatear_fecha_es(fecha_obj):
+    if not isinstance(fecha_obj, date):
+        return str(fecha_obj)
+    return f"{DIAS_SEMANA[fecha_obj.weekday()]} {fecha_obj.day} {MESES_ES[fecha_obj.month - 1]} {fecha_obj.year}"
+
+
+def a_minutos(hhmm):
+    """Convierte 'HH:MM' o datetime.time a minutos desde las 00:00."""
+    if hhmm is None or pd.isna(hhmm):
+        return None
+    if isinstance(hhmm, time):
+        return hhmm.hour * 60 + hhmm.minute
+    txt = str(hhmm).strip()
+    if txt in ("", "None", "nan", "NaT"):
+        return None
+    try:
+        partes = txt.split(":")
+        return int(partes[0]) * 60 + int(partes[1])
+    except Exception:
+        return None
+
+
+def parse_optional_time(t_str, default=time(9, 0)):
+    mins = a_minutos(t_str)
+    if mins is None:
+        return default
+    return time(mins // 60, mins % 60)
+
+
+def formatear_horario_visita(hora_inicio, hora_fin):
+    ini = str(hora_inicio).strip() if pd.notna(hora_inicio) and str(hora_inicio).strip() else ""
+    fin = str(hora_fin).strip() if pd.notna(hora_fin) and str(hora_fin).strip() else ""
+    if ini and fin:
+        return f"{ini}–{fin}"
+    if ini:
+        return ini
+    return "Flexible"
+
+
+def formatear_horario_lugar(hora_apertura, hora_cierre, dias_cerrado=None):
+    ap = str(hora_apertura).strip() if pd.notna(hora_apertura) and str(hora_apertura).strip() else ""
+    ci = str(hora_cierre).strip() if pd.notna(hora_cierre) and str(hora_cierre).strip() else ""
+    cerr = str(dias_cerrado).strip() if pd.notna(dias_cerrado) and str(dias_cerrado).strip() else ""
+    partes = []
+    if ap and ci:
+        partes.append(f"{ap}–{ci}")
+    if cerr:
+        partes.append(f"Cierra: {cerr}")
+    return " · ".join(partes)
+
+
+def obtener_contexto_ciudad_dia(fecha_dia, df_hoteles, df_trans=None, es_ultimo_dia=False):
+    """
+    Espera df_hoteles con columnas: d_in (date), d_out (date), ciudad (str)
+    y df_trans opcional con columnas: d_salida (date), d_llegada (date).
+    """
+    estancias = df_hoteles[
+        df_hoteles["d_in"].notna()
+        & df_hoteles["d_out"].notna()
+        & (df_hoteles["d_in"] < fecha_dia)
+        & (df_hoteles["d_out"] > fecha_dia)
+    ]
+    salidas = df_hoteles[df_hoteles["d_out"] == fecha_dia]
+    llegadas = df_hoteles[df_hoteles["d_in"] == fecha_dia]
+
+    def ciudades_limpias(df_sub):
+        vals = [str(c).strip() for c in df_sub["ciudad"].dropna().unique()]
+        return [c for c in vals if c and c != "Sin ciudad"]
+
+    ciudades_salida = ciudades_limpias(salidas)
+    ciudades_llegada = ciudades_limpias(llegadas)
+    ciudades_estancia = ciudades_limpias(estancias)
+    ciudades_base = set(ciudades_salida + ciudades_llegada + ciudades_estancia)
+
+    en_transito = False
+    if df_trans is not None and not df_trans.empty:
+        nocturnos = df_trans[
+            df_trans["d_salida"].notna()
+            & df_trans["d_llegada"].notna()
+            & (df_trans["d_salida"] <= fecha_dia)
+            & (df_trans["d_llegada"] > fecha_dia)
+        ]
+        en_transito = not nocturnos.empty
+
+    alerta = None
+
+    if not salidas.empty and not llegadas.empty:
+        origen = " / ".join(ciudades_salida) or "Sin ciudad"
+        destino = " / ".join(ciudades_llegada) or "Sin ciudad"
+        if origen == destino:
+            etiqueta = f"📍 {origen} (Cambio de alojamiento)"
+        else:
+            etiqueta = f"📍 {origen} ➔ {destino}"
+    elif not estancias.empty:
+        etiqueta = f"📍 {' / '.join(ciudades_estancia) or 'Sin ciudad'}"
+    elif not llegadas.empty:
+        etiqueta = f"📍 {' / '.join(ciudades_llegada) or 'Sin ciudad'} (Llegada)"
+    elif not salidas.empty:
+        etiqueta = f"📍 {' / '.join(ciudades_salida) or 'Sin ciudad'} (Check-out)"
+        if en_transito:
+            etiqueta += " · 🌙 Tránsito nocturno"
+        elif not es_ultimo_dia:
+            alerta = "⚠️ Sin alojamiento registrado para esta noche (tras check-out)"
+    else:
+        if en_transito:
+            etiqueta = "🌙 En tránsito nocturno"
+        else:
+            etiqueta = "📍 Ciudad sin asignar"
+            if not es_ultimo_dia:
+                alerta = "⚠️ Sin alojamiento registrado para esta noche"
+
+    return {
+        "etiqueta": etiqueta,
+        "ciudades_base": ciudades_base,
+        "alerta": alerta,
+    }
+
+
+def validar_actividad(actividad, fecha_dia, ciudades_base_dia):
+    """Devuelve lista de alertas suaves para la actividad."""
+    avisos = []
+
+    # 1. Validación flexible de ciudad (no bloquea day trips, solo informa)
+    ciudad_act = str(actividad.get("ciudad") or "").strip()
+    if ciudad_act and ciudad_act != "Sin ciudad" and ciudades_base_dia and ciudad_act not in ciudades_base_dia:
+        base_txt = " / ".join(sorted(ciudades_base_dia))
+        avisos.append(f"🧭 Fuera de ciudad base ({base_txt})")
+
+    # 2. Validación de día cerrado
+    dias_cerrado = actividad.get("dias_cerrado")
+    if pd.notna(dias_cerrado) and str(dias_cerrado).strip() and isinstance(fecha_dia, date):
+        dia_nombre = DIAS_SEMANA[fecha_dia.weekday()]
+        cerrados = [d.strip() for d in str(dias_cerrado).split(",") if d.strip()]
+        if dia_nombre in cerrados:
+            avisos.append(f"🚫 Cerrado los {dia_nombre}")
+
+    # 3. Validación de horario planeado vs. apertura del lugar
+    ap = a_minutos(actividad.get("hora_apertura"))
+    ci = a_minutos(actividad.get("hora_cierre"))
+    ini = a_minutos(actividad.get("hora_inicio"))
+    fin = a_minutos(actividad.get("hora_fin"))
+
+    if ap is not None and ci is not None and ini is not None:
+        es_nocturno = ci < ap  # Ej. 18:00 a 02:00
+
+        def esta_abierto(m):
+            if not es_nocturno:
+                return ap <= m <= ci
+            return m >= ap or m <= ci
+
+        if not esta_abierto(ini):
+            avisos.append(
+                f"⏰ Inicio ({actividad['hora_inicio']}) fuera de horario ({actividad['hora_apertura']}–{actividad['hora_cierre']})"
+            )
+        else:
+            if fin is not None and not esta_abierto(fin):
+                avisos.append(
+                    f"⏰ Termina ({actividad['hora_fin']}) después del cierre ({actividad['hora_cierre']})"
+                )
+            elif ap != ci:
+                minutos_al_cierre = (ci - ini) % 1440
+                if 0 <= minutos_al_cierre <= 30:
+                    avisos.append(f"⏳ Muy cerca del cierre (cierra a las {actividad['hora_cierre']})")
+
+    if ini is not None and fin is not None:
+        es_nocturno_lugar = (ap is not None and ci is not None and ci < ap)
+        if not es_nocturno_lugar and fin <= ini:
+            avisos.append("⚠️ La hora de salida es anterior o igual a la de entrada")
+
+    return avisos
 
 def sincronizar_gasto(origen_tipo, origen_id, categoria, concepto, monto, divisa, pagado=None):
     divisa_limpia = (divisa or "MXN").strip().upper() or "MXN"
@@ -438,26 +620,52 @@ def generar_ics():
             except Exception:
                 continue
 
-    # 3. Actividades (eventos de día completo)
+    # 3. Actividades (con hora planeada si existe; si no, evento de día completo)
     df_a = cargar_datos("SELECT * FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''")
     for _, row in df_a.iterrows():
         try:
             d_act = datetime.strptime(str(row["fecha"])[:10], "%Y-%m-%d").date()
-            d_sig = d_act + timedelta(days=1)
             desc_partes = [f"Tipo: {row['tipo']}"]
-            if pd.notna(row["estado_reserva"]) and row["estado_reserva"] not in ("", "N/A"):
+
+            hor_lugar = formatear_horario_lugar(
+                row.get("hora_apertura"), row.get("hora_cierre"), row.get("dias_cerrado")
+            )
+            if hor_lugar:
+                desc_partes.append(f"Horario lugar: {hor_lugar}")
+            if pd.notna(row.get("estado_reserva")) and row["estado_reserva"] not in ("", "N/A"):
                 desc_partes.append(f"Reserva: {row['estado_reserva']}")
             if pd.notna(row.get("url_documento")) and row.get("url_documento"):
                 desc_partes.append(f"Documento: {row['url_documento']}")
-            if pd.notna(row["notas"]) and row["notas"]:
+            if pd.notna(row.get("notas")) and row["notas"]:
                 desc_partes.append(f"Notas: {row['notas']}")
+
+            ini_min = a_minutos(row.get("hora_inicio"))
+            if ini_min is not None:
+                dt_start = datetime.combine(d_act, parse_optional_time(row["hora_inicio"]))
+                fin_min = a_minutos(row.get("hora_fin"))
+                if fin_min is not None:
+                    dt_end = datetime.combine(d_act, parse_optional_time(row["hora_fin"]))
+                    if dt_end <= dt_start:
+                        dt_end += timedelta(days=1)
+                else:
+                    dt_end = dt_start + timedelta(hours=1)
+
+                bloque_tiempo = [
+                    f"DTSTART:{dt_start.strftime('%Y%m%dT%H%M%S')}",
+                    f"DTEND:{dt_end.strftime('%Y%m%dT%H%M%S')}",
+                ]
+            else:
+                d_sig = d_act + timedelta(days=1)
+                bloque_tiempo = [
+                    f"DTSTART;VALUE=DATE:{d_act.strftime('%Y%m%d')}",
+                    f"DTEND;VALUE=DATE:{d_sig.strftime('%Y%m%d')}",
+                ]
 
             lineas += [
                 "BEGIN:VEVENT",
                 f"UID:act-{row['id_actividad']}@organizadorviaje",
                 f"DTSTAMP:{ahora_utc}",
-                f"DTSTART;VALUE=DATE:{d_act.strftime('%Y%m%d')}",
-                f"DTEND;VALUE=DATE:{d_sig.strftime('%Y%m%d')}",
+                *bloque_tiempo,
                 f"SUMMARY:Actividad: {escapar_ics(row['nombre'])}",
                 f"DESCRIPTION:{escapar_ics(' | '.join(desc_partes))}",
                 "END:VEVENT"
@@ -544,21 +752,32 @@ if menu == "🗺️ Itinerario Maestro":
         "FROM Desplazamientos ORDER BY fecha_hora_salida"
     )
     df_hoteles = cargar_datos(
-        "SELECT id_alojamiento, nombre, fecha_hora_checkin, fecha_hora_checkout, reservacion_ref, url_ubicacion, url_documento "
-        "FROM Alojamientos"
+        "SELECT a.id_alojamiento, a.nombre, COALESCE(l.nombre, 'Sin ciudad') AS ciudad, "
+        "a.fecha_hora_checkin, a.fecha_hora_checkout, a.reservacion_ref, a.url_ubicacion, a.url_documento "
+        "FROM Alojamientos a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar"
     )
     df_act = cargar_datos(
-        "SELECT id_actividad, nombre, tipo, fecha, estado_reserva, notas, url_documento "
-        "FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''"
+        "SELECT a.id_actividad, a.nombre, COALESCE(l.nombre, 'Sin ciudad') AS ciudad, "
+        "a.tipo, a.fecha, a.estado_reserva, a.notas, a.url_documento, "
+        "a.hora_apertura, a.hora_cierre, a.dias_cerrado, a.hora_inicio, a.hora_fin "
+        "FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar "
+        "WHERE a.fecha IS NOT NULL AND a.fecha != ''"
     )
     df_check = cargar_datos("SELECT completado FROM Checklist")
 
     df_trans["fecha_salida"] = df_trans["fecha_hora_salida"].astype(str).str[:10]
+    df_trans["fecha_llegada"] = df_trans["fecha_hora_llegada"].astype(str).str[:10]
+    df_trans["d_salida"] = df_trans["fecha_salida"].apply(parse_optional_date)
+    df_trans["d_llegada"] = df_trans["fecha_llegada"].apply(parse_optional_date)
+
     df_hoteles["fecha_in"] = df_hoteles["fecha_hora_checkin"].astype(str).str[:10]
     df_hoteles["fecha_out"] = df_hoteles["fecha_hora_checkout"].astype(str).str[:10]
+    df_hoteles["d_in"] = df_hoteles["fecha_in"].apply(parse_optional_date)
+    df_hoteles["d_out"] = df_hoteles["fecha_out"].apply(parse_optional_date)
 
     todas_las_fechas = (
         df_trans["fecha_salida"].tolist()
+        + df_trans["fecha_llegada"].tolist()
         + df_hoteles["fecha_in"].tolist()
         + df_hoteles["fecha_out"].tolist()
         + df_act["fecha"].astype(str).str[:10].tolist()
@@ -569,12 +788,8 @@ if menu == "🗺️ Itinerario Maestro":
     hoy = date.today()
     noches_totales = 0
     for _, h in df_hoteles.iterrows():
-        try:
-            d_in = datetime.strptime(h["fecha_in"], "%Y-%m-%d").date()
-            d_out = datetime.strptime(h["fecha_out"], "%Y-%m-%d").date()
-            noches_totales += max((d_out - d_in).days, 0)
-        except Exception:
-            pass
+        if pd.notna(h["d_in"]) and pd.notna(h["d_out"]):
+            noches_totales += max((h["d_out"] - h["d_in"]).days, 0)
 
     reservas_pend = int((df_act["estado_reserva"] == "Pendiente").sum()) if not df_act.empty else 0
     check_pend = int((df_check["completado"] == 0).sum()) if not df_check.empty else 0
@@ -632,25 +847,87 @@ if menu == "🗺️ Itinerario Maestro":
                 dias_a_mostrar = [dia_sel]
 
         for dia in dias_a_mostrar:
-            num_dia = (datetime.strptime(dia, "%Y-%m-%d").date() - min_date).days + 1
+            fecha_dia = datetime.strptime(dia, "%Y-%m-%d").date()
+            num_dia = (fecha_dia - min_date).days + 1
+            es_ultimo_dia = (fecha_dia == max_date)
+
+            ctx = obtener_contexto_ciudad_dia(fecha_dia, df_hoteles, df_trans, es_ultimo_dia=es_ultimo_dia)
+
             with st.container():
-                st.subheader(f"📅 Día {num_dia} — {dia}")
+                st.subheader(f"📅 Día {num_dia} — {formatear_fecha_es(fecha_dia)} — {ctx['etiqueta']}")
+                if ctx["alerta"]:
+                    st.caption(ctx["alerta"])
 
-                checkins_hoy = df_hoteles[df_hoteles["fecha_in"] == dia]
-                for _, hotel in checkins_hoy.iterrows():
-                    ref_txt = f" · 🔖 Ref: `{hotel['reservacion_ref']}`" if pd.notna(hotel["reservacion_ref"]) and hotel["reservacion_ref"] else ""
-                    link_map = f" [📍 Mapa]({hotel['url_ubicacion']})" if pd.notna(hotel["url_ubicacion"]) and hotel["url_ubicacion"] else ""
-                    link_doc = f" [📄 Reserva]({hotel['url_documento']})" if pd.notna(hotel["url_documento"]) and hotel["url_documento"] else ""
-                    st.info(f"🏨 **Check-in**: {hotel['nombre']} (A partir de las {str(hotel['fecha_hora_checkin'])[11:16]}){ref_txt}{link_map}{link_doc}")
-
-                estancias = df_hoteles[(df_hoteles["fecha_in"] < dia) & (df_hoteles["fecha_out"] > dia)]
+                # Hospedaje activo durante todo el día (referencia rápida con links)
+                estancias = df_hoteles[
+                    df_hoteles["d_in"].notna()
+                    & df_hoteles["d_out"].notna()
+                    & (df_hoteles["d_in"] < fecha_dia)
+                    & (df_hoteles["d_out"] > fecha_dia)
+                ]
                 for _, hotel in estancias.iterrows():
                     link_map = f" [📍 Mapa]({hotel['url_ubicacion']})" if pd.notna(hotel["url_ubicacion"]) and hotel["url_ubicacion"] else ""
                     link_doc = f" [📄 Reserva]({hotel['url_documento']})" if pd.notna(hotel["url_documento"]) and hotel["url_documento"] else ""
                     st.info(f"🛏️ **Hospedaje**: {hotel['nombre']}{link_map}{link_doc}")
 
+                # Actividades del día: separar flexibles (sin hora_inicio) vs. con horario
+                acts_hoy = df_act[df_act["fecha"].astype(str).str[:10] == dia]
+                acts_flex = []
+                acts_con_hora = []
+                for _, act in acts_hoy.iterrows():
+                    if a_minutos(act["hora_inicio"]) is None:
+                        acts_flex.append(act)
+                    else:
+                        acts_con_hora.append(act)
+
+                if acts_flex:
+                    st.markdown("**📌 Actividades flexibles (sin hora fija)**")
+                    for act in acts_flex:
+                        icono = "🛍️" if act["tipo"] == "Compras" else "🍽️" if act["tipo"] == "Comida" else "🌲" if act["tipo"] == "Naturaleza" else "📸"
+                        hor_lugar = formatear_horario_lugar(act["hora_apertura"], act["hora_cierre"], act["dias_cerrado"])
+                        hor_txt = f" · 🕒 Abierto {hor_lugar}" if hor_lugar else ""
+                        est_txt = " · ⚠️ Reserva pendiente" if act["estado_reserva"] == "Pendiente" else (
+                            " · ✅ Reserva confirmada" if act["estado_reserva"] == "Confirmada" else ""
+                        )
+                        link_doc_act = f" [🎟️ Boleto/Doc]({act['url_documento']})" if pd.notna(act["url_documento"]) and str(act["url_documento"]).strip() else ""
+                        avisos = validar_actividad(act.to_dict(), fecha_dia, ctx["ciudades_base"])
+                        avisos_txt = (" · " + " · ".join(avisos)) if avisos else ""
+                        notas_txt = f"\n\n📝 {act['notas']}" if pd.notna(act["notas"]) and str(act["notas"]).strip() else ""
+                        st.success(f"{icono} **{act['nombre']}**{hor_txt}{est_txt}{avisos_txt}{link_doc_act}{notas_txt}")
+
+                # --- LÍNEA DE TIEMPO CRONOLÓGICA ---
+                eventos_cron = []
+
+                # 1. Check-outs
+                checkouts_hoy = df_hoteles[df_hoteles["fecha_out"] == dia]
+                for _, hotel in checkouts_hoy.iterrows():
+                    hora_out = str(hotel["fecha_hora_checkout"])[11:16]
+                    ini_m = a_minutos(hora_out)
+                    ini_m = ini_m if ini_m is not None else 660
+                    eventos_cron.append({
+                        "inicio_min": ini_m,
+                        "fin_min": None,
+                        "orden_tipo": 0,
+                        "estilo": "error",
+                        "nombre_corto": f"Check-out {hotel['nombre']}",
+                        "texto": f"👋 **{hora_out} · Check-out**: {hotel['nombre']}"
+                    })
+
+                # 2. Transportes (salidas del día)
                 viajes_hoy = df_trans[df_trans["fecha_salida"] == dia]
                 for _, viaje in viajes_hoy.iterrows():
+                    hora_salida = str(viaje["fecha_hora_salida"])[11:16]
+                    hora_llegada = str(viaje["fecha_hora_llegada"])[11:16]
+                    sal_m = a_minutos(hora_salida)
+                    sal_m = sal_m if sal_m is not None else 0
+                    lle_m = a_minutos(hora_llegada)
+                    if viaje["fecha_llegada"] == dia and lle_m is not None and lle_m > sal_m:
+                        fin_m = lle_m
+                    elif viaje["fecha_llegada"] != dia:
+                        fin_m = 1440
+                    else:
+                        fin_m = None
+
                     link_doc = f" [📄 Boleto]({viaje['url_documento']})" if pd.notna(viaje["url_documento"]) and viaje["url_documento"] else ""
                     ref_txt = f" · 🔖 Ref: `{viaje['reservacion_ref']}`" if pd.notna(viaje["reservacion_ref"]) and viaje["reservacion_ref"] else ""
                     zh_o = f" ({viaje['zona_horaria_origen']})" if pd.notna(viaje["zona_horaria_origen"]) and viaje["zona_horaria_origen"] else ""
@@ -663,32 +940,106 @@ if menu == "🗺️ Itinerario Maestro":
                         viaje["zona_horaria_destino"]
                     )
                     dur_txt = f" · ⏱️ {duracion}" if duracion else ""
-                    hora_salida = str(viaje["fecha_hora_salida"])[11:16]
+                    eventos_cron.append({
+                        "inicio_min": sal_m,
+                        "fin_min": fin_m,
+                        "orden_tipo": 1,
+                        "estilo": "warning",
+                        "nombre_corto": f"{viaje['tipo_transporte']} ({viaje['origen']} ➔ {viaje['destino']})",
+                        "texto": (
+                            f"🚆 **{hora_salida} · {viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} "
+                            f"(Salida: {hora_salida}{zh_o} — Llegada: {hora_llegada}{zh_d}{cambio_dia}){dur_txt}{ref_txt}{link_doc}"
+                        )
+                    })
+
+                # 2b. Llegadas de transportes nocturnos/multidía que salieron un día anterior
+                llegadas_hoy = df_trans[(df_trans["fecha_llegada"] == dia) & (df_trans["fecha_salida"] != dia)]
+                for _, viaje in llegadas_hoy.iterrows():
                     hora_llegada = str(viaje["fecha_hora_llegada"])[11:16]
+                    lle_m = a_minutos(hora_llegada)
+                    lle_m = lle_m if lle_m is not None else 0
+                    zh_d = f" ({viaje['zona_horaria_destino']})" if pd.notna(viaje["zona_horaria_destino"]) and viaje["zona_horaria_destino"] else ""
+                    eventos_cron.append({
+                        "inicio_min": lle_m,
+                        "fin_min": None,
+                        "orden_tipo": 1,
+                        "estilo": "warning",
+                        "nombre_corto": f"Llegada {viaje['tipo_transporte']} a {viaje['destino']}",
+                        "texto": f"🛬 **{hora_llegada}{zh_d} · Llegada ({viaje['tipo_transporte']})**: desde {viaje['origen']} ➔ {viaje['destino']}"
+                    })
 
-                    st.warning(
-                        f"🚆 **{viaje['tipo_transporte']}**: {viaje['origen']} ➔ {viaje['destino']} "
-                        f"(Salida: {hora_salida}{zh_o} — Llegada: {hora_llegada}{zh_d}{cambio_dia}){dur_txt}{ref_txt}{link_doc}"
-                    )
+                # 3. Actividades con hora_inicio
+                for act in acts_con_hora:
+                    ini_m = a_minutos(act["hora_inicio"])
+                    fin_m = a_minutos(act["hora_fin"])
+                    if fin_m is not None and fin_m <= ini_m:
+                        fin_m = None  # Evita falsos cruces si cruza medianoche
 
-                acts_hoy = df_act[df_act["fecha"].astype(str).str[:10] == dia]
-                for _, act in acts_hoy.iterrows():
                     icono = "🛍️" if act["tipo"] == "Compras" else "🍽️" if act["tipo"] == "Comida" else "🌲" if act["tipo"] == "Naturaleza" else "📸"
+                    rango_visita = formatear_horario_visita(act["hora_inicio"], act["hora_fin"])
+                    hor_lugar = formatear_horario_lugar(act["hora_apertura"], act["hora_cierre"], act["dias_cerrado"])
+                    hor_txt = f" · _Abierto {hor_lugar}_" if hor_lugar else ""
                     est_txt = " · ⚠️ Reserva pendiente" if act["estado_reserva"] == "Pendiente" else (
                         " · ✅ Reserva confirmada" if act["estado_reserva"] == "Confirmada" else ""
                     )
                     link_doc_act = f" [🎟️ Boleto/Doc]({act['url_documento']})" if pd.notna(act["url_documento"]) and str(act["url_documento"]).strip() else ""
+                    avisos = validar_actividad(act.to_dict(), fecha_dia, ctx["ciudades_base"])
+                    avisos_txt = ("\n\n" + " · ".join(avisos)) if avisos else ""
                     notas_txt = f"\n\n📝 {act['notas']}" if pd.notna(act["notas"]) and str(act["notas"]).strip() else ""
-                    st.success(f"{icono} **Actividad**: {act['nombre']}{est_txt}{link_doc_act}{notas_txt}")
 
-                checkouts_hoy = df_hoteles[df_hoteles["fecha_out"] == dia]
-                for _, hotel in checkouts_hoy.iterrows():
-                    st.error(f"👋 **Check-out**: {hotel['nombre']} (Antes de las {str(hotel['fecha_hora_checkout'])[11:16]})")
+                    eventos_cron.append({
+                        "inicio_min": ini_m,
+                        "fin_min": fin_m,
+                        "orden_tipo": 2,
+                        "estilo": "success",
+                        "nombre_corto": act["nombre"],
+                        "texto": f"{icono} **{rango_visita} · {act['nombre']}**{hor_txt}{est_txt}{link_doc_act}{avisos_txt}{notas_txt}"
+                    })
+
+                # 4. Check-ins
+                checkins_hoy = df_hoteles[df_hoteles["fecha_in"] == dia]
+                for _, hotel in checkins_hoy.iterrows():
+                    hora_in = str(hotel["fecha_hora_checkin"])[11:16]
+                    ini_m = a_minutos(hora_in)
+                    ini_m = ini_m if ini_m is not None else 900
+                    ref_txt = f" · 🔖 Ref: `{hotel['reservacion_ref']}`" if pd.notna(hotel["reservacion_ref"]) and hotel["reservacion_ref"] else ""
+                    link_map = f" [📍 Mapa]({hotel['url_ubicacion']})" if pd.notna(hotel["url_ubicacion"]) and hotel["url_ubicacion"] else ""
+                    link_doc = f" [📄 Reserva]({hotel['url_documento']})" if pd.notna(hotel["url_documento"]) and hotel["url_documento"] else ""
+                    eventos_cron.append({
+                        "inicio_min": ini_m,
+                        "fin_min": None,
+                        "orden_tipo": 3,
+                        "estilo": "info",
+                        "nombre_corto": f"Check-in {hotel['nombre']}",
+                        "texto": f"🏨 **{hora_in} · Check-in**: {hotel['nombre']} (A partir de las {hora_in}){ref_txt}{link_map}{link_doc}"
+                    })
+
+                # Ordenar línea de tiempo y detectar traslapes
+                eventos_cron.sort(key=lambda e: (e["inicio_min"], e["orden_tipo"]))
+                ultimo_fin_min = -1
+                ultimo_nombre = ""
+
+                for ev in eventos_cron:
+                    cruce_txt = ""
+                    if ultimo_fin_min > ev["inicio_min"]:
+                        cruce_txt = f"\n\n⏱️ **Posible cruce con {ultimo_nombre}**"
+                    if ev["fin_min"] is not None and ev["fin_min"] > ultimo_fin_min:
+                        ultimo_fin_min = ev["fin_min"]
+                        ultimo_nombre = ev["nombre_corto"]
+
+                    mensaje_final = ev["texto"] + cruce_txt
+                    if ev["estilo"] == "info":
+                        st.info(mensaje_final)
+                    elif ev["estilo"] == "warning":
+                        st.warning(mensaje_final)
+                    elif ev["estilo"] == "success":
+                        st.success(mensaje_final)
+                    else:
+                        st.error(mensaje_final)
 
                 st.markdown("---")
     else:
         st.info("Agrega fechas a tus registros para generar el itinerario.")
-
 
 # --- PESTAÑA 1: LUGARES ---
 elif menu == "📍 Lugares":
@@ -1094,48 +1445,116 @@ elif menu == "📸 Actividades":
     if not opciones_lugares:
         st.warning("Primero agrega al menos una ciudad en la pestaña **📍 Lugares** para registrar actividades.")
     else:
+        ver_act = st.session_state.setdefault("act_form_ver", 0)
         with st.expander("➕ Agregar Nueva Actividad"):
-            with st.form("form_nueva_actividad", clear_on_submit=True):
-                col1, col2, col3 = st.columns(3)
-                with col1:
-                    nombre_act = st.text_input("Nombre de la actividad")
-                    lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()))
-                    f_act = st.date_input("Fecha Planeada (Aparecerá en el Itinerario)")
-                with col2:
-                    tipo_act = st.selectbox("Tipo", tipos_act_disp)
-                    req_reserva = st.checkbox("¿Requiere reserva?")
-                    url_doc_act = st.text_input("📄 Enlace a Boleto/Documento (Drive, Klook, PDF)")
-                with col3:
-                    costo_act = st.number_input("Costo", min_value=0.0, step=10.0)
-                    divisa_act = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
-                    pagado_act = st.checkbox("¿Ya pagado?", value=False)
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                nombre_act = st.text_input("Nombre de la actividad", key=f"new_act_nom_{ver_act}")
+                lugar_seleccionado = st.selectbox("Lugar", list(opciones_lugares.keys()), key=f"new_act_lug_{ver_act}")
+                f_act = st.date_input("Fecha Planeada (Aparecerá en el Itinerario)", key=f"new_act_fec_{ver_act}")
+            with col2:
+                tipo_act = st.selectbox("Tipo", tipos_act_disp, key=f"new_act_tip_{ver_act}")
+                req_reserva = st.checkbox("¿Requiere reserva?", key=f"new_act_res_{ver_act}")
+                url_doc_act = st.text_input("📄 Enlace a Boleto/Documento (Drive, Klook, PDF)", key=f"new_act_doc_{ver_act}")
+            with col3:
+                costo_act = st.number_input("Costo", min_value=0.0, step=10.0, key=f"new_act_cos_{ver_act}")
+                divisa_act = st.text_input("Divisa (Ej: MXN, USD)", value="MXN", key=f"new_act_div_{ver_act}")
+                pagado_act = st.checkbox("¿Ya pagado?", value=False, key=f"new_act_pag_{ver_act}")
 
-                notas_act = st.text_area("Notas o Enlaces (Ej: Llevar bloqueador, horario de entrada)")
+            st.markdown("**🕒 Horarios (opcionales)**")
+            col_chk1, col_chk2 = st.columns(2)
+            tiene_horario_lugar = col_chk1.checkbox("Registrar horario de apertura del lugar", key=f"new_act_chklug_{ver_act}")
+            tiene_horario_visita = col_chk2.checkbox("Definir hora planeada de visita", key=f"new_act_chkvis_{ver_act}")
 
-                if st.form_submit_button("Guardar Actividad") and nombre_act.strip():
+            hora_apertura_str, hora_cierre_str, dias_cerrado_str = None, None, None
+            hora_inicio_str, hora_fin_str = None, None
+
+            if tiene_horario_lugar:
+                c1, c2, c3 = st.columns([1, 1, 2])
+                h_ap = c1.time_input("Abre a las", value=time(9, 0), key=f"new_act_hap_{ver_act}")
+                h_ci = c2.time_input("Cierra a las", value=time(18, 0), key=f"new_act_hci_{ver_act}")
+                dias_cerr = c3.multiselect("Días que cierra", DIAS_SEMANA, key=f"new_act_dcerr_{ver_act}")
+                hora_apertura_str = h_ap.strftime("%H:%M")
+                hora_cierre_str = h_ci.strftime("%H:%M")
+                dias_cerrado_str = ", ".join(dias_cerr) if dias_cerr else None
+
+            if tiene_horario_visita:
+                v1, v2, v3 = st.columns([1, 1, 1])
+                h_ini = v1.time_input("Hora de entrada / inicio", value=time(10, 0), key=f"new_act_hini_{ver_act}")
+                definir_fin = v3.checkbox("Incluir hora de salida", value=True, key=f"new_act_dfin_{ver_act}")
+                hora_inicio_str = h_ini.strftime("%H:%M")
+                if definir_fin:
+                    h_fin = v2.time_input("Hora de salida / fin", value=time(12, 0), key=f"new_act_hfin_{ver_act}")
+                    hora_fin_str = h_fin.strftime("%H:%M")
+
+            # Validación en vivo antes de guardar
+            if tiene_horario_lugar or tiene_horario_visita:
+                avisos_previos = validar_actividad(
+                    {
+                        "hora_apertura": hora_apertura_str,
+                        "hora_cierre": hora_cierre_str,
+                        "dias_cerrado": dias_cerrado_str,
+                        "hora_inicio": hora_inicio_str,
+                        "hora_fin": hora_fin_str,
+                    },
+                    f_act,
+                    set(),
+                )
+                for av in avisos_previos:
+                    st.warning(av)
+
+            notas_act = st.text_area("Notas o Enlaces (Ej: Llevar bloqueador, recomendaciones)", key=f"new_act_not_{ver_act}")
+
+            if st.button("Guardar Actividad", type="primary", key=f"btn_save_act_{ver_act}"):
+                if nombre_act.strip():
                     estado = "Pendiente" if req_reserva else "N/A"
                     ejecutar_query(
-                        "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha, notas, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (int(opciones_lugares[lugar_seleccionado]), nombre_act.strip(), tipo_act, req_reserva, estado, costo_act, str(f_act), notas_act.strip(), url_doc_act.strip())
+                        "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha, notas, url_documento, hora_apertura, hora_cierre, dias_cerrado, hora_inicio, hora_fin) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            int(opciones_lugares[lugar_seleccionado]),
+                            nombre_act.strip(),
+                            tipo_act,
+                            req_reserva,
+                            estado,
+                            costo_act,
+                            str(f_act),
+                            notas_act.strip(),
+                            url_doc_act.strip(),
+                            hora_apertura_str,
+                            hora_cierre_str,
+                            dias_cerrado_str,
+                            hora_inicio_str,
+                            hora_fin_str,
+                        )
                     )
                     nuevo_id_a = cargar_datos("SELECT MAX(id_actividad) AS id FROM Actividades").iloc[0]["id"]
                     sincronizar_gasto(
                         "Actividad", int(nuevo_id_a), "Actividades",
                         f"Actividad: {nombre_act.strip()}", costo_act, divisa_act, pagado=pagado_act
                     )
+                    st.session_state["act_form_ver"] = ver_act + 1
                     st.success("Actividad guardada y presupuesto sincronizado.")
                     st.rerun()
+                else:
+                    st.error("Escribe el nombre de la actividad.")
 
     df_act = cargar_datos(
-        'SELECT a.id_actividad, a.nombre AS "Actividad", COALESCE(l.nombre, \'Sin ciudad\') AS "Ciudad", '
-        'a.fecha AS "Fecha", a.tipo AS "Tipo", a.estado_reserva AS "Reserva", '
+        'SELECT a.id_actividad, a.id_lugar, a.nombre AS "Actividad", COALESCE(l.nombre, \'Sin ciudad\') AS "Ciudad", '
+        'a.fecha AS "Fecha", a.hora_inicio, a.hora_fin, a.hora_apertura, a.hora_cierre, a.dias_cerrado, '
+        'a.tipo AS "Tipo", a.estado_reserva AS "Reserva", '
         'a.costo_estimado AS "Costo Est.", a.url_documento AS "Documento", a.notas AS "Notas" '
         'FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar '
-        'ORDER BY a.fecha'
+        'ORDER BY a.fecha, COALESCE(a.hora_inicio, \'99:99\'), a.nombre'
     )
     if not df_act.empty:
+        df_act["Visita"] = df_act.apply(lambda r: formatear_horario_visita(r["hora_inicio"], r["hora_fin"]), axis=1)
+        df_act["Horario Lugar"] = df_act.apply(
+            lambda r: formatear_horario_lugar(r["hora_apertura"], r["hora_cierre"], r["dias_cerrado"]), axis=1
+        )
+
         st.dataframe(
-            df_act.drop(columns=["id_actividad"]),
+            df_act[["Actividad", "Ciudad", "Fecha", "Visita", "Horario Lugar", "Tipo", "Reserva", "Costo Est.", "Documento", "Notas"]],
             use_container_width=True,
             hide_index=True,
             column_config={"Documento": st.column_config.LinkColumn("Documento")}
@@ -1153,61 +1572,134 @@ elif menu == "📸 Actividades":
         col_edit, col_del = st.columns([3, 1])
         with col_edit:
             with st.popover("✏️ Editar Actividad"):
-                with st.form("form_editar_actividad"):
-                    gasto_a = cargar_datos(
-                        "SELECT divisa, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?",
-                        (id_sel,)
-                    )
-                    val_div_a = gasto_a.iloc[0]["divisa"] if not gasto_a.empty else "MXN"
-                    val_pag_a = bool(gasto_a.iloc[0]["pagado"]) if not gasto_a.empty else False
-                    d_act = df_act[df_act["id_actividad"] == id_sel].iloc[0]
+                gasto_a = cargar_datos(
+                    "SELECT divisa, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?",
+                    (id_sel,)
+                )
+                val_div_a = gasto_a.iloc[0]["divisa"] if not gasto_a.empty else "MXN"
+                val_pag_a = bool(gasto_a.iloc[0]["pagado"]) if not gasto_a.empty else False
+                d_act = df_act[df_act["id_actividad"] == id_sel].iloc[0]
 
-                    n_nom = st.text_input("Nombre", value=d_act["Actividad"] if pd.notna(d_act["Actividad"]) else "")
-                    try:
-                        val_f = datetime.strptime(str(d_act["Fecha"])[:10], "%Y-%m-%d").date() if pd.notna(d_act["Fecha"]) and d_act["Fecha"] else date.today()
-                    except Exception:
-                        val_f = date.today()
-                    n_f = st.date_input("Fecha", value=val_f)
+                n_nom = st.text_input("Nombre", value=d_act["Actividad"] if pd.notna(d_act["Actividad"]) else "", key=f"ed_act_nom_{id_sel}")
 
+                lista_ciudades_act = list(opciones_lugares.keys())
+                if lista_ciudades_act:
+                    idx_ciu = lista_ciudades_act.index(d_act["Ciudad"]) if d_act["Ciudad"] in lista_ciudades_act else 0
+                    n_ciu_sel = st.selectbox("Ciudad", lista_ciudades_act, index=idx_ciu, key=f"ed_act_ciu_{id_sel}")
+                    n_id_lugar = int(opciones_lugares[n_ciu_sel])
+                else:
+                    n_id_lugar = int(d_act["id_lugar"]) if pd.notna(d_act["id_lugar"]) else None
+
+                try:
+                    val_f = datetime.strptime(str(d_act["Fecha"])[:10], "%Y-%m-%d").date() if pd.notna(d_act["Fecha"]) and d_act["Fecha"] else date.today()
+                except Exception:
+                    val_f = date.today()
+                n_f = st.date_input("Fecha", value=val_f, key=f"ed_act_fec_{id_sel}")
+
+                c_te1, c_te2 = st.columns(2)
+                with c_te1:
                     idx_tip = tipos_act_disp.index(d_act["Tipo"]) if d_act["Tipo"] in tipos_act_disp else 0
-                    n_tip = st.selectbox("Tipo", tipos_act_disp, index=idx_tip)
-
+                    n_tip = st.selectbox("Tipo", tipos_act_disp, index=idx_tip, key=f"ed_act_tip_{id_sel}")
+                with c_te2:
                     idx_est = estados_res_disp.index(d_act["Reserva"]) if d_act["Reserva"] in estados_res_disp else 0
-                    n_est = st.selectbox("Estado Reserva", estados_res_disp, index=idx_est)
+                    n_est = st.selectbox("Estado Reserva", estados_res_disp, index=idx_est, key=f"ed_act_est_{id_sel}")
 
-                    c_cost1, c_cost2 = st.columns(2)
-                    with c_cost1:
-                        n_cos = st.number_input(
-                            "Costo Estimado",
-                            min_value=0.0,
-                            value=float(d_act["Costo Est."]) if pd.notna(d_act["Costo Est."]) else 0.0,
-                            step=10.0
-                        )
-                    with c_cost2:
-                        n_div_a = st.text_input("Divisa", value=val_div_a)
+                # Horarios opcionales en edición
+                st.markdown("**🕒 Horarios (opcionales)**")
+                tiene_ap_actual = a_minutos(d_act["hora_apertura"]) is not None or a_minutos(d_act["hora_cierre"]) is not None or (pd.notna(d_act["dias_cerrado"]) and str(d_act["dias_cerrado"]).strip() != "")
+                tiene_vis_actual = a_minutos(d_act["hora_inicio"]) is not None
 
-                    n_pag_a = st.checkbox("¿Ya pagado?", value=val_pag_a)
-                    n_doc_a = st.text_input("📄 Enlace a Boleto/Documento", value=d_act["Documento"] if pd.notna(d_act["Documento"]) else "")
-                    n_notas = st.text_area("Notas o Enlaces", value=d_act["Notas"] if pd.notna(d_act["Notas"]) else "")
+                ed_chk_lug = st.checkbox("Registrar horario de apertura del lugar", value=tiene_ap_actual, key=f"ed_act_chklug_{id_sel}")
+                ed_ap_str, ed_ci_str, ed_cerr_str = None, None, None
+                if ed_chk_lug:
+                    eh1, eh2 = st.columns(2)
+                    ed_hap = eh1.time_input("Abre a las", value=parse_optional_time(d_act["hora_apertura"], time(9, 0)), key=f"ed_act_hap_{id_sel}")
+                    ed_hci = eh2.time_input("Cierra a las", value=parse_optional_time(d_act["hora_cierre"], time(18, 0)), key=f"ed_act_hci_{id_sel}")
+                    cerr_actual = [
+                        d.strip() for d in str(d_act["dias_cerrado"]).split(",")
+                        if d.strip() in DIAS_SEMANA
+                    ] if pd.notna(d_act["dias_cerrado"]) and str(d_act["dias_cerrado"]).strip() else []
+                    ed_dcerr = st.multiselect("Días que cierra", DIAS_SEMANA, default=cerr_actual, key=f"ed_act_dcerr_{id_sel}")
+                    ed_ap_str = ed_hap.strftime("%H:%M")
+                    ed_ci_str = ed_hci.strftime("%H:%M")
+                    ed_cerr_str = ", ".join(ed_dcerr) if ed_dcerr else None
 
-                    if st.form_submit_button("Actualizar"):
-                        ejecutar_query(
-                            "UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=?, notas=?, url_documento=? WHERE id_actividad=?",
-                            (n_nom.strip(), str(n_f), n_tip, n_est, n_cos, n_notas.strip(), n_doc_a.strip(), id_sel)
+                ed_chk_vis = st.checkbox("Definir hora planeada de visita", value=tiene_vis_actual, key=f"ed_act_chkvis_{id_sel}")
+                ed_ini_str, ed_fin_str = None, None
+                if ed_chk_vis:
+                    ev1, ev2 = st.columns(2)
+                    ed_hini = ev1.time_input("Hora entrada / inicio", value=parse_optional_time(d_act["hora_inicio"], time(10, 0)), key=f"ed_act_hini_{id_sel}")
+                    ed_ini_str = ed_hini.strftime("%H:%M")
+                    tiene_fin_actual = a_minutos(d_act["hora_fin"]) is not None
+                    ed_def_fin = st.checkbox("Incluir hora de salida", value=tiene_fin_actual, key=f"ed_act_dfin_{id_sel}")
+                    if ed_def_fin:
+                        ed_hfin = ev2.time_input("Hora salida / fin", value=parse_optional_time(d_act["hora_fin"], time(12, 0)), key=f"ed_act_hfin_{id_sel}")
+                        ed_fin_str = ed_hfin.strftime("%H:%M")
+
+                if ed_chk_lug or ed_chk_vis:
+                    avisos_ed = validar_actividad(
+                        {
+                            "hora_apertura": ed_ap_str,
+                            "hora_cierre": ed_ci_str,
+                            "dias_cerrado": ed_cerr_str,
+                            "hora_inicio": ed_ini_str,
+                            "hora_fin": ed_fin_str,
+                        },
+                        n_f,
+                        set(),
+                    )
+                    for av in avisos_ed:
+                        st.warning(av)
+
+                c_cost1, c_cost2 = st.columns(2)
+                with c_cost1:
+                    n_cos = st.number_input(
+                        "Costo Estimado",
+                        min_value=0.0,
+                        value=float(d_act["Costo Est."]) if pd.notna(d_act["Costo Est."]) else 0.0,
+                        step=10.0,
+                        key=f"ed_act_cos_{id_sel}"
+                    )
+                with c_cost2:
+                    n_div_a = st.text_input("Divisa", value=val_div_a, key=f"ed_act_div_{id_sel}")
+
+                n_pag_a = st.checkbox("¿Ya pagado?", value=val_pag_a, key=f"ed_act_pag_{id_sel}")
+                n_doc_a = st.text_input("📄 Enlace a Boleto/Documento", value=d_act["Documento"] if pd.notna(d_act["Documento"]) else "", key=f"ed_act_doc_{id_sel}")
+                n_notas = st.text_area("Notas o Enlaces", value=d_act["Notas"] if pd.notna(d_act["Notas"]) else "", key=f"ed_act_not_{id_sel}")
+
+                if st.button("Actualizar", type="primary", key=f"btn_upd_act_{id_sel}"):
+                    ejecutar_query(
+                        "UPDATE Actividades SET id_lugar=?, nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=?, notas=?, url_documento=?, hora_apertura=?, hora_cierre=?, dias_cerrado=?, hora_inicio=?, hora_fin=? "
+                        "WHERE id_actividad=?",
+                        (
+                            n_id_lugar,
+                            n_nom.strip(),
+                            str(n_f),
+                            n_tip,
+                            n_est,
+                            n_cos,
+                            n_notas.strip(),
+                            n_doc_a.strip(),
+                            ed_ap_str,
+                            ed_ci_str,
+                            ed_cerr_str,
+                            ed_ini_str,
+                            ed_fin_str,
+                            id_sel,
                         )
-                        sincronizar_gasto(
-                            "Actividad", id_sel, "Actividades",
-                            f"Actividad: {n_nom.strip()}", n_cos, n_div_a, pagado=n_pag_a
-                        )
-                        st.rerun()
+                    )
+                    sincronizar_gasto(
+                        "Actividad", id_sel, "Actividades",
+                        f"Actividad: {n_nom.strip()}", n_cos, n_div_a, pagado=n_pag_a
+                    )
+                    st.rerun()
 
         with col_del:
             if st.button("🗑️ Eliminar Actividad", type="primary"):
                 ejecutar_query("DELETE FROM Actividades WHERE id_actividad = ?", (id_sel,))
                 ejecutar_query("DELETE FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?", (id_sel,))
                 st.rerun()
-
-
+                
 # --- PESTAÑA 6: BÓVEDA DE DOCUMENTOS Y CHECKLIST ---
 elif menu == "📋 Documentos y Checklist":
     st.header("📋 Bóveda de Documentos y Checklist")
