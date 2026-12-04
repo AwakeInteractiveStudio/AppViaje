@@ -4,6 +4,7 @@ import numpy as np
 from datetime import datetime, timedelta, date, time
 import pytz
 import io
+import hmac
 import psycopg2
 from psycopg2.extensions import register_adapter, AsIs
 
@@ -14,6 +15,40 @@ register_adapter(np.float64, AsIs)
 register_adapter(np.bool_, AsIs)
 
 st.set_page_config(page_title="Organizador de Viaje", page_icon="✈️", layout="wide")
+
+
+# --- CONTROL DE ACCESO (CONTRASEÑA) ---
+def obtener_password_configurada():
+    try:
+        return str(st.secrets.get("APP_PASSWORD", "")).strip()
+    except Exception:
+        return ""
+
+
+def verificar_acceso():
+    password_correcta = obtener_password_configurada()
+    if not password_correcta:
+        return True
+
+    if st.session_state.get("autenticado", False):
+        return True
+
+    st.title("🔐 Acceso al Organizador de Viaje")
+    with st.form("login_form"):
+        password = st.text_input("Contraseña", type="password")
+        submit = st.form_submit_button("Entrar", use_container_width=True)
+
+    if submit:
+        if hmac.compare_digest(password, password_correcta):
+            st.session_state["autenticado"] = True
+            st.rerun()
+        else:
+            st.error("Contraseña incorrecta.")
+    return False
+
+
+if not verificar_acceso():
+    st.stop()
 
 
 # --- FUNCIONES DE BASE DE DATOS Y CONFIGURACIÓN ---
@@ -42,7 +77,6 @@ def ejecutar_query(query, parametros=None):
     finally:
         conn.close()
     st.cache_data.clear()
-    # Invalida respaldos preparados en sesión para evitar descargas desactualizadas
     st.session_state.pop("excel_bytes", None)
     st.session_state.pop("ics_bytes", None)
 
@@ -116,6 +150,17 @@ def inicializar_db():
     """)
 
     ejecutar_query("""
+        CREATE TABLE IF NOT EXISTS Documentos (
+            id_documento INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT,
+            categoria TEXT,
+            url_documento TEXT,
+            fecha_vencimiento TEXT,
+            notas TEXT
+        )
+    """)
+
+    ejecutar_query("""
         CREATE TABLE IF NOT EXISTS Presupuesto (
             id_gasto INTEGER PRIMARY KEY AUTOINCREMENT,
             categoria TEXT,
@@ -125,7 +170,6 @@ def inicializar_db():
         )
     """)
 
-    # Tablas de configuración para presupuesto consolidado
     ejecutar_query("""
         CREATE TABLE IF NOT EXISTS Configuracion (
             clave TEXT PRIMARY KEY,
@@ -140,15 +184,17 @@ def inicializar_db():
         )
     """)
 
-    # Reparar columnas faltantes en tablas existentes
+    # Reparar / agregar columnas en tablas existentes
     for col in ["fecha_hora_checkin", "fecha_hora_checkout", "url_ubicacion"]:
         ejecutar_query(f"ALTER TABLE Alojamientos ADD COLUMN IF NOT EXISTS {col} TEXT")
     ejecutar_query("ALTER TABLE Puntos_Transito ADD COLUMN IF NOT EXISTS url_ubicacion TEXT")
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS estado_reserva TEXT")
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS costo_estimado REAL")
     ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS requiere_reserva BOOLEAN")
+    ejecutar_query("ALTER TABLE Actividades ADD COLUMN IF NOT EXISTS url_documento TEXT")
     ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_tipo TEXT")
     ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS origen_id INTEGER")
+    ejecutar_query("ALTER TABLE Presupuesto ADD COLUMN IF NOT EXISTS pagado BOOLEAN DEFAULT FALSE")
 
 
 inicializar_db()
@@ -165,22 +211,33 @@ def parse_datetime(dt_str):
         return date.today(), time(12, 0)
 
 
-def sincronizar_gasto(origen_tipo, origen_id, categoria, concepto, monto, divisa):
+def parse_optional_date(d_str):
+    if pd.isna(d_str) or not d_str or str(d_str).strip() == "":
+        return None
+    try:
+        return datetime.strptime(str(d_str)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def sincronizar_gasto(origen_tipo, origen_id, categoria, concepto, monto, divisa, pagado=None):
     divisa_limpia = (divisa or "MXN").strip().upper() or "MXN"
     if monto and monto > 0:
         existe = cargar_datos(
-            "SELECT id_gasto FROM Presupuesto WHERE origen_tipo = ? AND origen_id = ?",
+            "SELECT id_gasto, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo = ? AND origen_id = ?",
             (origen_tipo, int(origen_id))
         )
         if not existe.empty:
+            estado_pagado = bool(pagado) if pagado is not None else bool(existe.iloc[0]["pagado"])
             ejecutar_query(
-                "UPDATE Presupuesto SET categoria=?, concepto=?, monto=?, divisa=? WHERE origen_tipo=? AND origen_id=?",
-                (categoria, concepto, float(monto), divisa_limpia, origen_tipo, int(origen_id))
+                "UPDATE Presupuesto SET categoria=?, concepto=?, monto=?, divisa=?, pagado=? WHERE origen_tipo=? AND origen_id=?",
+                (categoria, concepto, float(monto), divisa_limpia, estado_pagado, origen_tipo, int(origen_id))
             )
         else:
+            estado_pagado = bool(pagado) if pagado is not None else False
             ejecutar_query(
-                "INSERT INTO Presupuesto (categoria, concepto, monto, divisa, origen_tipo, origen_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (categoria, concepto, float(monto), divisa_limpia, origen_tipo, int(origen_id))
+                "INSERT INTO Presupuesto (categoria, concepto, monto, divisa, origen_tipo, origen_id, pagado) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (categoria, concepto, float(monto), divisa_limpia, origen_tipo, int(origen_id), estado_pagado)
             )
     else:
         ejecutar_query(
@@ -297,6 +354,7 @@ def generar_excel():
         cargar_datos("SELECT * FROM Desplazamientos").to_excel(writer, sheet_name="Transportes", index=False)
         cargar_datos("SELECT * FROM Actividades").to_excel(writer, sheet_name="Actividades", index=False)
         cargar_datos("SELECT * FROM Presupuesto").to_excel(writer, sheet_name="Presupuesto", index=False)
+        cargar_datos("SELECT * FROM Documentos").to_excel(writer, sheet_name="Documentos", index=False)
         cargar_datos("SELECT * FROM Checklist").to_excel(writer, sheet_name="Checklist", index=False)
         cargar_datos("SELECT * FROM Lugares").to_excel(writer, sheet_name="Lugares", index=False)
         cargar_datos("SELECT * FROM Puntos_Transito").to_excel(writer, sheet_name="Puntos de Tránsito", index=False)
@@ -389,6 +447,8 @@ def generar_ics():
             desc_partes = [f"Tipo: {row['tipo']}"]
             if pd.notna(row["estado_reserva"]) and row["estado_reserva"] not in ("", "N/A"):
                 desc_partes.append(f"Reserva: {row['estado_reserva']}")
+            if pd.notna(row.get("url_documento")) and row.get("url_documento"):
+                desc_partes.append(f"Documento: {row['url_documento']}")
             if pd.notna(row["notas"]) and row["notas"]:
                 desc_partes.append(f"Notas: {row['notas']}")
 
@@ -427,7 +487,7 @@ menu = st.sidebar.radio(
     ]
 )
 
-# Respaldos bajo demanda (evita disparar consultas en cada recarga)
+# Respaldos bajo demanda
 st.sidebar.markdown("---")
 st.sidebar.subheader("💾 Respaldos y Calendario")
 
@@ -455,6 +515,14 @@ if "ics_bytes" in st.session_state:
         use_container_width=True
     )
 
+st.sidebar.markdown("---")
+if obtener_password_configurada():
+    if st.sidebar.button("🔒 Cerrar sesión", use_container_width=True):
+        st.session_state["autenticado"] = False
+        st.rerun()
+else:
+    st.sidebar.caption("🔓 Acceso sin contraseña. Agrega `APP_PASSWORD` en `secrets.toml` para proteger la app.")
+
 # Cargar catálogos comunes
 try:
     df_lugares = cargar_datos("SELECT id_lugar, nombre FROM Lugares ORDER BY nombre")
@@ -480,7 +548,7 @@ if menu == "🗺️ Itinerario Maestro":
         "FROM Alojamientos"
     )
     df_act = cargar_datos(
-        "SELECT id_actividad, nombre, tipo, fecha, estado_reserva, notas "
+        "SELECT id_actividad, nombre, tipo, fecha, estado_reserva, notas, url_documento "
         "FROM Actividades WHERE fecha IS NOT NULL AND fecha != ''"
     )
     df_check = cargar_datos("SELECT completado FROM Checklist")
@@ -543,7 +611,6 @@ if menu == "🗺️ Itinerario Maestro":
             for i in range((max_date - min_date).days + 1)
         ]
 
-        # --- FILTRO RÁPIDO DE VISTA ---
         col_f1, col_f2 = st.columns([2, 2])
         with col_f1:
             modo_vista = st.radio(
@@ -607,11 +674,12 @@ if menu == "🗺️ Itinerario Maestro":
                 acts_hoy = df_act[df_act["fecha"].astype(str).str[:10] == dia]
                 for _, act in acts_hoy.iterrows():
                     icono = "🛍️" if act["tipo"] == "Compras" else "🍽️" if act["tipo"] == "Comida" else "🌲" if act["tipo"] == "Naturaleza" else "📸"
-                    est_txt = f" · ⚠️ Reserva pendiente" if act["estado_reserva"] == "Pendiente" else (
+                    est_txt = " · ⚠️ Reserva pendiente" if act["estado_reserva"] == "Pendiente" else (
                         " · ✅ Reserva confirmada" if act["estado_reserva"] == "Confirmada" else ""
                     )
+                    link_doc_act = f" [🎟️ Boleto/Doc]({act['url_documento']})" if pd.notna(act["url_documento"]) and str(act["url_documento"]).strip() else ""
                     notas_txt = f"\n\n📝 {act['notas']}" if pd.notna(act["notas"]) and str(act["notas"]).strip() else ""
-                    st.success(f"{icono} **Actividad**: {act['nombre']}{est_txt}{notas_txt}")
+                    st.success(f"{icono} **Actividad**: {act['nombre']}{est_txt}{link_doc_act}{notas_txt}")
 
                 checkouts_hoy = df_hoteles[df_hoteles["fecha_out"] == dia]
                 for _, hotel in checkouts_hoy.iterrows():
@@ -679,6 +747,7 @@ elif menu == "🏨 Alojamientos":
                     reserva_ref = st.text_input("Código de Reserva (Opcional)")
                     costo_hotel = st.number_input("Costo Total", min_value=0.0, step=50.0)
                     divisa_hotel = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
+                    pagado_hotel = st.checkbox("¿Ya pagado?", value=False)
                 with col2:
                     st.markdown("**Check-In**")
                     f_in = st.date_input("Fecha Entrada")
@@ -698,7 +767,10 @@ elif menu == "🏨 Alojamientos":
                         (int(opciones_lugares[lugar_sel]), nombre_hotel.strip(), checkin_str, checkout_str, reserva_ref.strip(), url_hotel.strip(), url_doc.strip())
                     )
                     nuevo_id = cargar_datos("SELECT MAX(id_alojamiento) AS id FROM Alojamientos").iloc[0]["id"]
-                    sincronizar_gasto("Alojamiento", int(nuevo_id), "Alojamiento", f"Alojamiento: {nombre_hotel.strip()}", costo_hotel, divisa_hotel)
+                    sincronizar_gasto(
+                        "Alojamiento", int(nuevo_id), "Alojamiento",
+                        f"Alojamiento: {nombre_hotel.strip()}", costo_hotel, divisa_hotel, pagado=pagado_hotel
+                    )
                     st.success("Alojamiento guardado y presupuesto sincronizado.")
                     st.rerun()
 
@@ -734,9 +806,13 @@ elif menu == "🏨 Alojamientos":
         with col_edit_h:
             with st.popover("✏️ Editar Hotel"):
                 with st.form("form_editar_hotel"):
-                    gasto_h = cargar_datos("SELECT monto, divisa FROM Presupuesto WHERE origen_tipo='Alojamiento' AND origen_id=?", (id_h_sel,))
+                    gasto_h = cargar_datos(
+                        "SELECT monto, divisa, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo='Alojamiento' AND origen_id=?",
+                        (id_h_sel,)
+                    )
                     val_costo_h = float(gasto_h.iloc[0]["monto"]) if not gasto_h.empty else 0.0
                     val_div_h = gasto_h.iloc[0]["divisa"] if not gasto_h.empty else "MXN"
+                    val_pag_h = bool(gasto_h.iloc[0]["pagado"]) if not gasto_h.empty else False
 
                     d_in, t_in = parse_datetime(datos_h["Check-In"])
                     d_out, t_out = parse_datetime(datos_h["Check-Out"])
@@ -755,6 +831,8 @@ elif menu == "🏨 Alojamientos":
                         n_doc_h = st.text_input("📄 Enlace a Reserva", value=datos_h["Documento"] if pd.notna(datos_h["Documento"]) else "")
                         n_div_h = st.text_input("Divisa", value=val_div_h)
 
+                    n_pag_h = st.checkbox("¿Ya pagado?", value=val_pag_h)
+
                     if st.form_submit_button("Actualizar"):
                         new_checkin = f"{nf_in} {nt_in.strftime('%H:%M')}"
                         new_checkout = f"{nf_out} {nt_out.strftime('%H:%M')}"
@@ -762,7 +840,10 @@ elif menu == "🏨 Alojamientos":
                             "UPDATE Alojamientos SET nombre=?, fecha_hora_checkin=?, fecha_hora_checkout=?, reservacion_ref=?, url_ubicacion=?, url_documento=? WHERE id_alojamiento=?",
                             (n_nom_h.strip(), new_checkin, new_checkout, n_res_h.strip(), n_url_h.strip(), n_doc_h.strip(), id_h_sel)
                         )
-                        sincronizar_gasto("Alojamiento", id_h_sel, "Alojamiento", f"Alojamiento: {n_nom_h.strip()}", n_costo_h, n_div_h)
+                        sincronizar_gasto(
+                            "Alojamiento", id_h_sel, "Alojamiento",
+                            f"Alojamiento: {n_nom_h.strip()}", n_costo_h, n_div_h, pagado=n_pag_h
+                        )
                         st.rerun()
         with col_del_h:
             if st.button("🗑️ Eliminar Hotel", type="primary"):
@@ -864,6 +945,7 @@ elif menu == "🚆 Transportes":
                 url_doc_trans = st.text_input("📄 Enlace al Boleto (Drive, PDF)")
                 costo_trans = st.number_input("Costo", min_value=0.0, step=50.0)
                 divisa_trans = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
+                pagado_trans = st.checkbox("¿Ya pagado?", value=False)
             with col2:
                 st.markdown("**Origen**")
                 origen_sel = st.selectbox("Desde", lista_puntos)
@@ -896,7 +978,10 @@ elif menu == "🚆 Transportes":
                     )
                     nuevo_id_t = cargar_datos("SELECT MAX(id_desplazamiento) AS id FROM Desplazamientos").iloc[0]["id"]
                     cat_p = "Vuelos" if tipo_trans == "Vuelo" else "Transporte Local"
-                    sincronizar_gasto("Transporte", int(nuevo_id_t), cat_p, f"{tipo_trans}: {origen_final} ➔ {destino_final}", costo_trans, divisa_trans)
+                    sincronizar_gasto(
+                        "Transporte", int(nuevo_id_t), cat_p,
+                        f"{tipo_trans}: {origen_final} ➔ {destino_final}", costo_trans, divisa_trans, pagado=pagado_trans
+                    )
                     st.success("Transporte guardado y presupuesto sincronizado.")
                     st.rerun()
                 else:
@@ -909,7 +994,6 @@ elif menu == "🚆 Transportes":
         'FROM Desplazamientos ORDER BY fecha_hora_salida'
     )
     if not df_trans.empty:
-        # Calcular columna de duración real para la tabla
         df_trans["Duración"] = df_trans.apply(
             lambda r: "".join(calcular_duracion_y_cambio_dia(r["Salida"], r["Llegada"], r["zona_horaria_origen"], r["zona_horaria_destino"])),
             axis=1
@@ -936,9 +1020,13 @@ elif menu == "🚆 Transportes":
         with col_edit_t:
             with st.popover("✏️ Editar Transporte"):
                 with st.form("form_editar_trans"):
-                    gasto_t = cargar_datos("SELECT monto, divisa FROM Presupuesto WHERE origen_tipo='Transporte' AND origen_id=?", (id_t_sel,))
+                    gasto_t = cargar_datos(
+                        "SELECT monto, divisa, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo='Transporte' AND origen_id=?",
+                        (id_t_sel,)
+                    )
                     val_costo_t = float(gasto_t.iloc[0]["monto"]) if not gasto_t.empty else 0.0
                     val_div_t = gasto_t.iloc[0]["divisa"] if not gasto_t.empty else "MXN"
+                    val_pag_t = bool(gasto_t.iloc[0]["pagado"]) if not gasto_t.empty else False
 
                     d_sal, t_sal = parse_datetime(datos_t["Salida"])
                     d_lle, t_lle = parse_datetime(datos_t["Llegada"])
@@ -968,6 +1056,7 @@ elif menu == "🚆 Transportes":
                         n_div_t = st.text_input("Divisa", value=val_div_t)
 
                     n_doc_t = st.text_input("📄 Enlace al Boleto", value=datos_t["Documento"] if pd.notna(datos_t["Documento"]) else "")
+                    n_pag_t = st.checkbox("¿Ya pagado?", value=val_pag_t)
 
                     if st.form_submit_button("Actualizar"):
                         final_ori = n_ori_man.strip() if n_ori_sel == "Otra (Nueva...)" else n_ori_sel
@@ -984,7 +1073,10 @@ elif menu == "🚆 Transportes":
                             (n_tip_t, final_ori, final_des, n_sal_str, n_lle_str, n_res_t.strip(), n_doc_t.strip(), zh_origen_ed, zh_destino_ed, id_t_sel)
                         )
                         cat_p = "Vuelos" if n_tip_t == "Vuelo" else "Transporte Local"
-                        sincronizar_gasto("Transporte", id_t_sel, cat_p, f"{n_tip_t}: {final_ori} ➔ {final_des}", n_costo_t, n_div_t)
+                        sincronizar_gasto(
+                            "Transporte", id_t_sel, cat_p,
+                            f"{n_tip_t}: {final_ori} ➔ {final_des}", n_costo_t, n_div_t, pagado=n_pag_t
+                        )
                         st.rerun()
         with col_del_t:
             if st.button("🗑️ Eliminar Transporte", type="primary"):
@@ -1012,32 +1104,42 @@ elif menu == "📸 Actividades":
                 with col2:
                     tipo_act = st.selectbox("Tipo", tipos_act_disp)
                     req_reserva = st.checkbox("¿Requiere reserva?")
+                    url_doc_act = st.text_input("📄 Enlace a Boleto/Documento (Drive, Klook, PDF)")
                 with col3:
                     costo_act = st.number_input("Costo", min_value=0.0, step=10.0)
                     divisa_act = st.text_input("Divisa (Ej: MXN, USD)", value="MXN")
+                    pagado_act = st.checkbox("¿Ya pagado?", value=False)
 
-                notas_act = st.text_area("Notas o Enlaces (Ej: Link de Klook, llevar bloqueador)")
+                notas_act = st.text_area("Notas o Enlaces (Ej: Llevar bloqueador, horario de entrada)")
 
                 if st.form_submit_button("Guardar Actividad") and nombre_act.strip():
                     estado = "Pendiente" if req_reserva else "N/A"
                     ejecutar_query(
-                        "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha, notas) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (int(opciones_lugares[lugar_seleccionado]), nombre_act.strip(), tipo_act, req_reserva, estado, costo_act, str(f_act), notas_act.strip())
+                        "INSERT INTO Actividades (id_lugar, nombre, tipo, requiere_reserva, estado_reserva, costo_estimado, fecha, notas, url_documento) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (int(opciones_lugares[lugar_seleccionado]), nombre_act.strip(), tipo_act, req_reserva, estado, costo_act, str(f_act), notas_act.strip(), url_doc_act.strip())
                     )
                     nuevo_id_a = cargar_datos("SELECT MAX(id_actividad) AS id FROM Actividades").iloc[0]["id"]
-                    sincronizar_gasto("Actividad", int(nuevo_id_a), "Actividades", f"Actividad: {nombre_act.strip()}", costo_act, divisa_act)
+                    sincronizar_gasto(
+                        "Actividad", int(nuevo_id_a), "Actividades",
+                        f"Actividad: {nombre_act.strip()}", costo_act, divisa_act, pagado=pagado_act
+                    )
                     st.success("Actividad guardada y presupuesto sincronizado.")
                     st.rerun()
 
     df_act = cargar_datos(
         'SELECT a.id_actividad, a.nombre AS "Actividad", COALESCE(l.nombre, \'Sin ciudad\') AS "Ciudad", '
         'a.fecha AS "Fecha", a.tipo AS "Tipo", a.estado_reserva AS "Reserva", '
-        'a.costo_estimado AS "Costo Est.", a.notas AS "Notas" '
+        'a.costo_estimado AS "Costo Est.", a.url_documento AS "Documento", a.notas AS "Notas" '
         'FROM Actividades a LEFT JOIN Lugares l ON a.id_lugar = l.id_lugar '
         'ORDER BY a.fecha'
     )
     if not df_act.empty:
-        st.dataframe(df_act.drop(columns=["id_actividad"]), use_container_width=True, hide_index=True)
+        st.dataframe(
+            df_act.drop(columns=["id_actividad"]),
+            use_container_width=True,
+            hide_index=True,
+            column_config={"Documento": st.column_config.LinkColumn("Documento")}
+        )
         st.markdown("---")
         df_act["Etiqueta"] = (
             "#" + df_act["id_actividad"].astype(str) + " - "
@@ -1052,8 +1154,12 @@ elif menu == "📸 Actividades":
         with col_edit:
             with st.popover("✏️ Editar Actividad"):
                 with st.form("form_editar_actividad"):
-                    gasto_a = cargar_datos("SELECT divisa FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?", (id_sel,))
+                    gasto_a = cargar_datos(
+                        "SELECT divisa, COALESCE(pagado, FALSE) AS pagado FROM Presupuesto WHERE origen_tipo='Actividad' AND origen_id=?",
+                        (id_sel,)
+                    )
                     val_div_a = gasto_a.iloc[0]["divisa"] if not gasto_a.empty else "MXN"
+                    val_pag_a = bool(gasto_a.iloc[0]["pagado"]) if not gasto_a.empty else False
                     d_act = df_act[df_act["id_actividad"] == id_sel].iloc[0]
 
                     n_nom = st.text_input("Nombre", value=d_act["Actividad"] if pd.notna(d_act["Actividad"]) else "")
@@ -1080,14 +1186,19 @@ elif menu == "📸 Actividades":
                     with c_cost2:
                         n_div_a = st.text_input("Divisa", value=val_div_a)
 
+                    n_pag_a = st.checkbox("¿Ya pagado?", value=val_pag_a)
+                    n_doc_a = st.text_input("📄 Enlace a Boleto/Documento", value=d_act["Documento"] if pd.notna(d_act["Documento"]) else "")
                     n_notas = st.text_area("Notas o Enlaces", value=d_act["Notas"] if pd.notna(d_act["Notas"]) else "")
 
                     if st.form_submit_button("Actualizar"):
                         ejecutar_query(
-                            "UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=?, notas=? WHERE id_actividad=?",
-                            (n_nom.strip(), str(n_f), n_tip, n_est, n_cos, n_notas.strip(), id_sel)
+                            "UPDATE Actividades SET nombre=?, fecha=?, tipo=?, estado_reserva=?, costo_estimado=?, notas=?, url_documento=? WHERE id_actividad=?",
+                            (n_nom.strip(), str(n_f), n_tip, n_est, n_cos, n_notas.strip(), n_doc_a.strip(), id_sel)
                         )
-                        sincronizar_gasto("Actividad", id_sel, "Actividades", f"Actividad: {n_nom.strip()}", n_cos, n_div_a)
+                        sincronizar_gasto(
+                            "Actividad", id_sel, "Actividades",
+                            f"Actividad: {n_nom.strip()}", n_cos, n_div_a, pagado=n_pag_a
+                        )
                         st.rerun()
 
         with col_del:
@@ -1097,57 +1208,188 @@ elif menu == "📸 Actividades":
                 st.rerun()
 
 
-# --- PESTAÑA 6: CHECKLIST Y DOCUMENTOS ---
+# --- PESTAÑA 6: BÓVEDA DE DOCUMENTOS Y CHECKLIST ---
 elif menu == "📋 Documentos y Checklist":
-    st.header("📋 Tareas Previas y Documentos")
-    st.write("Controla pasaportes, visas, vacunas o cualquier preparativo antes de volar.")
+    st.header("📋 Bóveda de Documentos y Checklist")
 
-    with st.form("nuevo_item_checklist", clear_on_submit=True):
-        c1, c2, c3 = st.columns([2, 3, 1])
-        with c1:
-            cat_check = st.selectbox("Categoría", ["Documento", "Equipaje", "Salud", "Trámite"])
-        with c2:
-            item_check = st.text_input("Descripción (Ej: Renovar pasaporte)")
-        with c3:
-            st.markdown("<br>", unsafe_allow_html=True)
-            submit_check = st.form_submit_button("Agregar")
+    tab_docs, tab_check = st.tabs(["📂 Bóveda de Documentos", "✅ Checklist de Preparativos"])
 
-        if submit_check and item_check.strip():
-            ejecutar_query("INSERT INTO Checklist (categoria, item) VALUES (?, ?)", (cat_check, item_check.strip()))
-            st.rerun()
+    with tab_docs:
+        categorias_doc = ["Pasaporte / Visa", "Seguro de Viaje", "Salud / Vacunas", "Conectividad / eSIM", "Licencia / ID", "Otros"]
 
-    df_check = cargar_datos("SELECT id_item, categoria, item, completado FROM Checklist ORDER BY completado ASC, categoria")
-    if not df_check.empty:
-        total_chk = len(df_check)
-        hechos_chk = int((df_check["completado"] == 1).sum())
-        st.progress(hechos_chk / total_chk, text=f"Progreso del checklist: {hechos_chk} de {total_chk} completados")
+        with st.expander("➕ Agregar Documento General (Pasaporte, Seguro, Visa, eSIM)"):
+            with st.form("form_nuevo_doc", clear_on_submit=True):
+                c1, c2 = st.columns(2)
+                with c1:
+                    d_nombre = st.text_input("Nombre del documento * (Ej: Seguro Médico Internacional)")
+                    d_cat = st.selectbox("Categoría", categorias_doc)
+                with c2:
+                    d_url = st.text_input("🔗 Enlace al archivo * (Drive, Dropbox, PDF)")
+                    d_venc = st.date_input("Fecha de vencimiento (Opcional)", value=None)
+                d_notas = st.text_input("Notas / Número de póliza o folio (Opcional)")
 
-        for _, row in df_check.iterrows():
-            col_ch, col_txt, col_del = st.columns([0.5, 4, 0.5])
-            with col_ch:
-                is_done = st.checkbox("", value=bool(row["completado"]), key=f"chk_{row['id_item']}")
-                if is_done != bool(row["completado"]):
-                    ejecutar_query("UPDATE Checklist SET completado=? WHERE id_item=?", (int(is_done), int(row["id_item"])))
-                    st.rerun()
-            with col_txt:
-                if is_done:
-                    st.markdown(f"~~[{row['categoria']}] {row['item']}~~")
-                else:
-                    st.markdown(f"**[{row['categoria']}]** {row['item']}")
-            with col_del:
-                if st.button("❌", key=f"del_{row['id_item']}"):
-                    ejecutar_query("DELETE FROM Checklist WHERE id_item=?", (int(row["id_item"]),))
-                    st.rerun()
+                if st.form_submit_button("Guardar Documento"):
+                    if d_nombre.strip() and d_url.strip():
+                        venc_str = d_venc.isoformat() if d_venc else ""
+                        ejecutar_query(
+                            "INSERT INTO Documentos (nombre, categoria, url_documento, fecha_vencimiento, notas) VALUES (?, ?, ?, ?, ?)",
+                            (d_nombre.strip(), d_cat, d_url.strip(), venc_str, d_notas.strip())
+                        )
+                        st.success("Documento guardado en la bóveda.")
+                        st.rerun()
+                    else:
+                        st.warning("El nombre y el enlace son obligatorios.")
+
+        st.subheader("🗂️ Documentos Personales y Esenciales")
+        df_docs = cargar_datos("SELECT id, nombre, categoria, url_documento, fecha_vencimiento, notas FROM Documentos ORDER BY categoria, nombre")
+        hoy = date.today()
+
+        if df_docs.empty:
+            st.info("Aún no has agregado documentos generales a tu bóveda.")
+        else:
+            for _, d in df_docs.iterrows():
+                c_info, c_open, c_edit, c_del = st.columns([4.5, 1.5, 0.8, 0.8])
+                with c_info:
+                    detalle = f"**{d['nombre']}** · `{d['categoria']}`"
+                    if pd.notna(d["notas"]) and str(d["notas"]).strip():
+                        detalle += f"  \n_{d['notas']}_"
+                    st.markdown(detalle)
+
+                    vence = parse_optional_date(d["fecha_vencimiento"])
+                    if vence:
+                        dias_rest = (vence - hoy).days
+                        if dias_rest < 0:
+                            st.error(f"Vencido el {vence.strftime('%d/%m/%Y')}")
+                        elif dias_rest <= 180:
+                            st.warning(f"Vence en {dias_rest} días ({vence.strftime('%d/%m/%Y')}) — revisa requisito de vigencia de 6 meses.")
+                        else:
+                            st.caption(f"Vigente hasta: {vence.strftime('%d/%m/%Y')}")
+
+                with c_open:
+                    if pd.notna(d["url_documento"]) and str(d["url_documento"]).strip():
+                        st.link_button("📄 Abrir", str(d["url_documento"]).strip(), use_container_width=True)
+
+                with c_edit:
+                    with st.popover("✏️"):
+                        with st.form(f"form_edit_doc_{d['id_documento']}"):
+                            ed_nom = st.text_input("Nombre", value=d["nombre"] if pd.notna(d["nombre"]) else "")
+                            idx_dc = categorias_doc.index(d["categoria"]) if d["categoria"] in categorias_doc else len(categorias_doc) - 1
+                            ed_cat = st.selectbox("Categoría", categorias_doc, index=idx_dc)
+                            ed_url = st.text_input("Enlace", value=d["url_documento"] if pd.notna(d["url_documento"]) else "")
+                            ed_venc = st.date_input("Vencimiento (Opcional)", value=parse_optional_date(d["fecha_vencimiento"]))
+                            ed_not = st.text_input("Notas / Folio", value=d["notas"] if pd.notna(d["notas"]) else "")
+
+                            if st.form_submit_button("Actualizar"):
+                                ejecutar_query(
+                                    "UPDATE Documentos SET nombre=?, categoria=?, url_documento=?, fecha_vencimiento=?, notas=? WHERE id_documento=?",
+                                    (ed_nom.strip(), ed_cat, ed_url.strip(), ed_venc.isoformat() if ed_venc else "", ed_not.strip(), int(d["id_documento"]))
+                                )
+                                st.rerun()
+
+                with c_del:
+                    if st.button("🗑️", key=f"del_doc_{d['id_documento']}", help="Eliminar documento"):
+                        ejecutar_query("DELETE FROM Documentos WHERE id_documento=?", (int(d["id_documento"]),))
+                        st.rerun()
+
+                st.markdown("---")
+
+        st.subheader("🔗 Reservas y Boletos Vinculados del Viaje")
+        df_docs_h = cargar_datos(
+            "SELECT nombre, reservacion_ref, fecha_hora_checkin, url_documento FROM Alojamientos "
+            "WHERE url_documento IS NOT NULL AND TRIM(url_documento) != '' ORDER BY fecha_hora_checkin"
+        )
+        df_docs_t = cargar_datos(
+            "SELECT tipo_transporte, origen, destino, reservacion_ref, fecha_hora_salida, url_documento FROM Desplazamientos "
+            "WHERE url_documento IS NOT NULL AND TRIM(url_documento) != '' ORDER BY fecha_hora_salida"
+        )
+        df_docs_a = cargar_datos(
+            "SELECT nombre, fecha, estado_reserva, url_documento FROM Actividades "
+            "WHERE url_documento IS NOT NULL AND TRIM(url_documento) != '' ORDER BY fecha"
+        )
+
+        with st.expander(f"🏨 Hoteles ({len(df_docs_h)})", expanded=False):
+            if df_docs_h.empty:
+                st.caption("Sin documentos de alojamiento adjuntos todavía.")
+            else:
+                for _, row in df_docs_h.iterrows():
+                    ca, cb = st.columns([4, 1.5])
+                    ref = f" · Ref: `{row['reservacion_ref']}`" if pd.notna(row["reservacion_ref"]) and row["reservacion_ref"] else ""
+                    f_in_lbl = str(row["fecha_hora_checkin"])[:10] if pd.notna(row["fecha_hora_checkin"]) else ""
+                    ca.markdown(f"**{row['nombre']}** ({f_in_lbl}){ref}")
+                    cb.link_button("📄 Abrir", str(row["url_documento"]).strip(), use_container_width=True)
+
+        with st.expander(f"🚆 Transportes ({len(df_docs_t)})", expanded=False):
+            if df_docs_t.empty:
+                st.caption("Sin boletos de transporte adjuntos todavía.")
+            else:
+                for _, row in df_docs_t.iterrows():
+                    ca, cb = st.columns([4, 1.5])
+                    ref = f" · Ref: `{row['reservacion_ref']}`" if pd.notna(row["reservacion_ref"]) and row["reservacion_ref"] else ""
+                    f_sal_lbl = str(row["fecha_hora_salida"])[:10] if pd.notna(row["fecha_hora_salida"]) else ""
+                    ca.markdown(f"**{row['tipo_transporte']}**: {row['origen']} ➔ {row['destino']} ({f_sal_lbl}){ref}")
+                    cb.link_button("📄 Abrir", str(row["url_documento"]).strip(), use_container_width=True)
+
+        with st.expander(f"🎟️ Actividades ({len(df_docs_a)})", expanded=False):
+            if df_docs_a.empty:
+                st.caption("Sin boletos o documentos de actividades adjuntos todavía.")
+            else:
+                for _, row in df_docs_a.iterrows():
+                    ca, cb = st.columns([4, 1.5])
+                    f_act_lbl = str(row["fecha"])[:10] if pd.notna(row["fecha"]) else ""
+                    ca.markdown(f"**{row['nombre']}** ({f_act_lbl})")
+                    cb.link_button("📄 Abrir", str(row["url_documento"]).strip(), use_container_width=True)
+
+    with tab_check:
+        st.write("Controla pasaportes, visas, vacunas o cualquier preparativo antes de volar.")
+
+        with st.form("nuevo_item_checklist", clear_on_submit=True):
+            c1, c2, c3 = st.columns([2, 3, 1])
+            with c1:
+                cat_check = st.selectbox("Categoría", ["Documento", "Equipaje", "Salud", "Trámite"])
+            with c2:
+                item_check = st.text_input("Descripción (Ej: Renovar pasaporte)")
+            with c3:
+                st.markdown("<br>", unsafe_allow_html=True)
+                submit_check = st.form_submit_button("Agregar")
+
+            if submit_check and item_check.strip():
+                ejecutar_query("INSERT INTO Checklist (categoria, item) VALUES (?, ?)", (cat_check, item_check.strip()))
+                st.rerun()
+
+        df_check = cargar_datos("SELECT id_item, categoria, item, completado FROM Checklist ORDER BY completado ASC, categoria")
+        if not df_check.empty:
+            total_chk = len(df_check)
+            hechos_chk = int((df_check["completado"] == 1).sum())
+            st.progress(hechos_chk / total_chk, text=f"Progreso del checklist: {hechos_chk} de {total_chk} completados")
+
+            for _, row in df_check.iterrows():
+                col_ch, col_txt, col_del = st.columns([0.5, 4, 0.5])
+                with col_ch:
+                    is_done = st.checkbox("", value=bool(row["completado"]), key=f"chk_{row['id_item']}")
+                    if is_done != bool(row["completado"]):
+                        ejecutar_query("UPDATE Checklist SET completado=? WHERE id_item=?", (int(is_done), int(row["id_item"])))
+                        st.rerun()
+                with col_txt:
+                    if is_done:
+                        st.markdown(f"~~[{row['categoria']}] {row['item']}~~")
+                    else:
+                        st.markdown(f"**[{row['categoria']}]** {row['item']}")
+                with col_del:
+                    if st.button("❌", key=f"del_{row['id_item']}"):
+                        ejecutar_query("DELETE FROM Checklist WHERE id_item=?", (int(row["id_item"]),))
+                        st.rerun()
 
 
 # --- PESTAÑA 7: PRESUPUESTO ---
 elif menu == "💰 Presupuesto":
     st.header("📊 Dashboard de Presupuesto")
+    categorias_presupuesto = ["Vuelos", "Alojamiento", "Transporte Local", "Comida", "Actividades", "Compras", "Seguro/Visa", "Otros"]
 
     moneda_base, presupuesto_meta, tasas_cambio = obtener_config_presupuesto()
     df_presupuesto = cargar_datos(
         'SELECT id_gasto, categoria AS "Categoría", concepto AS "Concepto", monto AS "Monto", '
-        'divisa AS "Divisa", origen_tipo FROM Presupuesto ORDER BY id_gasto DESC'
+        'divisa AS "Divisa", origen_tipo, origen_id, COALESCE(pagado, FALSE) AS "Pagado" '
+        'FROM Presupuesto ORDER BY id_gasto DESC'
     )
 
     divisas_en_uso = sorted(df_presupuesto["Divisa"].dropna().str.upper().unique().tolist()) if not df_presupuesto.empty else []
@@ -1194,28 +1436,32 @@ elif menu == "💰 Presupuesto":
         with st.form("form_nuevo_gasto", clear_on_submit=True):
             c1, c2, c3, c4 = st.columns(4)
             with c1:
-                cat_gasto = st.selectbox("Categoría", ["Vuelos", "Alojamiento", "Transporte Local", "Comida", "Actividades", "Compras", "Seguro/Visa", "Otros"])
+                cat_gasto = st.selectbox("Categoría", categorias_presupuesto)
             with c2:
                 concepto_gasto = st.text_input("Concepto (Ej: Cena en Shibuya)")
             with c3:
                 monto_gasto = st.number_input("Monto", min_value=0.0, step=10.0)
             with c4:
                 divisa_gasto = st.text_input("Divisa (Ej: MXN, USD, EUR, JPY)", value=moneda_base)
+            pagado_gasto = st.checkbox("¿Ya pagado?", value=False)
 
             if st.form_submit_button("Registrar Gasto") and concepto_gasto.strip() and monto_gasto > 0:
                 ejecutar_query(
-                    "INSERT INTO Presupuesto (categoria, concepto, monto, divisa) VALUES (?, ?, ?, ?)",
-                    (cat_gasto, concepto_gasto.strip(), monto_gasto, (divisa_gasto or moneda_base).strip().upper())
+                    "INSERT INTO Presupuesto (categoria, concepto, monto, divisa, pagado) VALUES (?, ?, ?, ?, ?)",
+                    (cat_gasto, concepto_gasto.strip(), monto_gasto, (divisa_gasto or moneda_base).strip().upper(), pagado_gasto)
                 )
                 st.success("Gasto registrado.")
                 st.rerun()
 
-    # 3. Dashboard Consolidado + Desglose por Divisa
+    # 3. Dashboard Consolidado + Control de Pagos + Desglose por Divisa
     if not df_presupuesto.empty:
         df_presupuesto["Divisa"] = df_presupuesto["Divisa"].fillna(moneda_base).str.upper()
+        df_presupuesto["Pagado"] = df_presupuesto["Pagado"].fillna(False).astype(bool)
+        df_presupuesto["Estado"] = df_presupuesto["Pagado"].map({True: "✅ Pagado", False: "⏳ Pendiente"})
         df_presupuesto["Origen"] = df_presupuesto["origen_tipo"].apply(lambda x: f"🔗 {x}" if pd.notna(x) and str(x).strip() else "Manual")
         df_presupuesto["Tasa"] = df_presupuesto["Divisa"].map(lambda d: float(tasas_cambio.get(d, 1.0)))
-        df_presupuesto[f"Equiv. ({moneda_base})"] = df_presupuesto["Monto"] * df_presupuesto["Tasa"]
+        col_equiv = f"Equiv. ({moneda_base})"
+        df_presupuesto[col_equiv] = df_presupuesto["Monto"] * df_presupuesto["Tasa"]
 
         divisas_sin_tasa = [d for d in divisas_en_uso if d != moneda_base and d not in tasas_cambio]
         if divisas_sin_tasa:
@@ -1224,40 +1470,86 @@ elif menu == "💰 Presupuesto":
                 "Ajústalas en **⚙️ Configurar Moneda Base, Meta y Tipos de Cambio**."
             )
 
-        total_consolidado = float(df_presupuesto[f"Equiv. ({moneda_base})"].sum())
+        total_consolidado = float(df_presupuesto[col_equiv].sum())
+        total_pagado = float(df_presupuesto.loc[df_presupuesto["Pagado"], col_equiv].sum())
+        total_pendiente = total_consolidado - total_pagado
+
         min_f, max_f = obtener_rango_fechas_viaje()
         dias_viaje = (max_f - min_f).days + 1 if (min_f and max_f) else 0
         promedio_diario = total_consolidado / dias_viaje if dias_viaje > 0 else 0.0
 
         st.subheader(f"🌐 Resumen Consolidado ({moneda_base})")
         k1, k2, k3 = st.columns(3)
-        k1.metric(f"Gasto Total Consolidado", f"{total_consolidado:,.2f} {moneda_base}")
+        k1.metric("Gasto Total Consolidado", f"{total_consolidado:,.2f} {moneda_base}")
+        k2.metric("✅ Ya Pagado", f"{total_pagado:,.2f} {moneda_base}")
+        k3.metric("⏳ Pendiente por Pagar", f"{total_pendiente:,.2f} {moneda_base}")
 
+        k4, k5 = st.columns(2)
         if presupuesto_meta > 0:
             restante = presupuesto_meta - total_consolidado
-            k2.metric(
+            k4.metric(
                 "Meta del Viaje",
                 f"{presupuesto_meta:,.2f} {moneda_base}",
                 delta=f"{restante:,.2f} {moneda_base} {'disponibles' if restante >= 0 else 'excedidos'}",
                 delta_color="normal" if restante >= 0 else "inverse"
             )
         else:
-            k2.metric("Meta del Viaje", "Sin definir")
+            k4.metric("Meta del Viaje", "Sin definir")
 
         if dias_viaje > 0:
-            k3.metric(f"Promedio Diario ({dias_viaje} días)", f"{promedio_diario:,.2f} {moneda_base}")
+            k5.metric(f"Promedio Diario ({dias_viaje} días)", f"{promedio_diario:,.2f} {moneda_base}")
         else:
-            k3.metric("Gastos Registrados", f"{len(df_presupuesto)}")
+            k5.metric("Gastos Registrados", f"{len(df_presupuesto)}")
+
+        if total_consolidado > 0:
+            pct_pagado = total_pagado / total_consolidado
+            st.progress(min(pct_pagado, 1.0), text=f"Avance liquidado: {pct_pagado * 100:.1f}% pagado")
 
         if presupuesto_meta > 0:
-            pct = total_consolidado / presupuesto_meta
-            st.progress(min(pct, 1.0), text=f"Uso del presupuesto: {pct * 100:.1f}%")
-            if pct > 1.0:
+            pct_meta = total_consolidado / presupuesto_meta
+            st.progress(min(pct_meta, 1.0), text=f"Uso del presupuesto meta: {pct_meta * 100:.1f}%")
+            if pct_meta > 1.0:
                 st.error(f"Has superado tu presupuesto meta por {total_consolidado - presupuesto_meta:,.2f} {moneda_base}.")
 
-        gasto_cat_total = df_presupuesto.groupby("Categoría")[f"Equiv. ({moneda_base})"].sum().reset_index()
-        st.bar_chart(data=gasto_cat_total, x="Categoría", y=f"Equiv. ({moneda_base})", color="#ff4b4b")
+        gasto_cat_total = df_presupuesto.groupby("Categoría")[col_equiv].sum().reset_index()
+        st.bar_chart(data=gasto_cat_total, x="Categoría", y=col_equiv, color="#ff4b4b")
 
+        # 4. Control rápido de estado (Pagado vs. Pendiente)
+        st.markdown("---")
+        st.subheader("💳 Control Rápido de Pagos")
+        filtro_pago = st.radio(
+            "Mostrar gastos:",
+            ["Todos", "Pendientes", "Pagados"],
+            horizontal=True
+        )
+        if filtro_pago == "Pendientes":
+            df_ctrl = df_presupuesto[~df_presupuesto["Pagado"]]
+        elif filtro_pago == "Pagados":
+            df_ctrl = df_presupuesto[df_presupuesto["Pagado"]]
+        else:
+            df_ctrl = df_presupuesto
+
+        if df_ctrl.empty:
+            st.info(f"No hay gastos en estado '{filtro_pago}'.")
+        else:
+            for _, row in df_ctrl.iterrows():
+                c_txt, c_mon, c_tog = st.columns([4.5, 2.5, 1.5])
+                c_txt.markdown(f"**{row['Concepto']}** · `{row['Categoría']}` · _{row['Origen']}_")
+                monto_lbl = f"{row['Monto']:,.2f} {row['Divisa']}"
+                if row["Divisa"] != moneda_base:
+                    monto_lbl += f" *(≈ {row[col_equiv]:,.2f} {moneda_base})*"
+                c_mon.markdown(monto_lbl)
+
+                nuevo_est = c_tog.toggle(
+                    "Pagado",
+                    value=bool(row["Pagado"]),
+                    key=f"tog_pagado_{row['id_gasto']}"
+                )
+                if nuevo_est != bool(row["Pagado"]):
+                    ejecutar_query("UPDATE Presupuesto SET pagado=? WHERE id_gasto=?", (nuevo_est, int(row["id_gasto"])))
+                    st.rerun()
+
+        # 5. Desglose por Moneda Original
         st.markdown("---")
         st.subheader("💱 Desglose por Moneda Original")
         divisas_unicas = df_presupuesto["Divisa"].unique().tolist()
@@ -1267,7 +1559,13 @@ elif menu == "💰 Presupuesto":
             with tabs[idx]:
                 df_divisa = df_presupuesto[df_presupuesto["Divisa"] == divisa]
                 total_divisa = df_divisa["Monto"].sum()
-                st.metric(label=f"Gasto Total en {divisa}", value=f"{total_divisa:,.2f} {divisa}")
+                pag_divisa = df_divisa.loc[df_divisa["Pagado"], "Monto"].sum()
+                pend_divisa = total_divisa - pag_divisa
+
+                md1, md2, md3 = st.columns(3)
+                md1.metric(f"Total en {divisa}", f"{total_divisa:,.2f} {divisa}")
+                md2.metric(f"✅ Pagado ({divisa})", f"{pag_divisa:,.2f} {divisa}")
+                md3.metric(f"⏳ Pendiente ({divisa})", f"{pend_divisa:,.2f} {divisa}")
 
                 col_grafica, col_tabla = st.columns([1, 1])
                 with col_grafica:
@@ -1277,24 +1575,58 @@ elif menu == "💰 Presupuesto":
                 with col_tabla:
                     st.caption("Movimientos")
                     st.dataframe(
-                        df_divisa[["Categoría", "Concepto", "Monto", "Divisa", "Origen"]],
+                        df_divisa[["Estado", "Categoría", "Concepto", "Monto", "Divisa", "Origen"]],
                         use_container_width=True,
                         hide_index=True
                     )
 
-        # 4. Eliminar Gastos
+        # 6. Editar y Eliminar Gastos
         st.markdown("---")
-        df_presupuesto["Etiqueta_Del"] = (
+        df_presupuesto["Etiqueta_Gestion"] = (
             "#" + df_presupuesto["id_gasto"].astype(str) + " - "
+            + df_presupuesto["Estado"] + " | "
             + df_presupuesto["Categoría"].fillna("") + " | "
             + df_presupuesto["Concepto"].fillna("") + " ("
             + df_presupuesto["Monto"].map(lambda x: f"{x:,.2f}") + " "
             + df_presupuesto["Divisa"].fillna("") + ")"
         )
-        opc_del_gasto = dict(zip(df_presupuesto["Etiqueta_Del"], df_presupuesto["id_gasto"]))
-        g_sel = st.selectbox("Selecciona un gasto para eliminar:", list(opc_del_gasto.keys()))
-        if st.button("🗑️ Eliminar Gasto", type="primary"):
-            ejecutar_query("DELETE FROM Presupuesto WHERE id_gasto=?", (int(opc_del_gasto[g_sel]),))
-            st.rerun()
+        opc_gest_gasto = dict(zip(df_presupuesto["Etiqueta_Gestion"], df_presupuesto["id_gasto"]))
+        g_sel = st.selectbox("Selecciona un gasto a gestionar:", list(opc_gest_gasto.keys()))
+        id_g_sel = int(opc_gest_gasto[g_sel])
+        datos_g = df_presupuesto[df_presupuesto["id_gasto"] == id_g_sel].iloc[0]
+
+        col_ed_g, col_del_g = st.columns([3, 1])
+        with col_ed_g:
+            with st.popover("✏️ Editar Gasto"):
+                with st.form("form_editar_gasto"):
+                    if pd.notna(datos_g["origen_tipo"]) and str(datos_g["origen_tipo"]).strip():
+                        st.caption(f"🔗 Gasto vinculado a {datos_g['origen_tipo']} (#{int(datos_g['origen_id'])})")
+
+                    idx_cat_g = categorias_presupuesto.index(datos_g["Categoría"]) if datos_g["Categoría"] in categorias_presupuesto else len(categorias_presupuesto) - 1
+                    e_cat = st.selectbox("Categoría", categorias_presupuesto, index=idx_cat_g)
+                    e_conc = st.text_input("Concepto", value=datos_g["Concepto"] if pd.notna(datos_g["Concepto"]) else "")
+                    ce1, ce2 = st.columns(2)
+                    with ce1:
+                        e_monto = st.number_input("Monto", min_value=0.0, value=float(datos_g["Monto"]), step=10.0)
+                    with ce2:
+                        e_div = st.text_input("Divisa", value=datos_g["Divisa"] if pd.notna(datos_g["Divisa"]) else moneda_base)
+                    e_pagado = st.checkbox("Marcado como pagado", value=bool(datos_g["Pagado"]))
+
+                    if st.form_submit_button("Actualizar Gasto"):
+                        ejecutar_query(
+                            "UPDATE Presupuesto SET categoria=?, concepto=?, monto=?, divisa=?, pagado=? WHERE id_gasto=?",
+                            (e_cat, e_conc.strip(), float(e_monto), (e_div or moneda_base).strip().upper(), e_pagado, id_g_sel)
+                        )
+                        if datos_g["origen_tipo"] == "Actividad" and pd.notna(datos_g["origen_id"]):
+                            ejecutar_query(
+                                "UPDATE Actividades SET costo_estimado=? WHERE id_actividad=?",
+                                (float(e_monto), int(datos_g["origen_id"]))
+                            )
+                        st.rerun()
+
+        with col_del_g:
+            if st.button("🗑️ Eliminar Gasto", type="primary"):
+                ejecutar_query("DELETE FROM Presupuesto WHERE id_gasto=?", (id_g_sel,))
+                st.rerun()
     else:
         st.info("Aún no has registrado ningún gasto.")
